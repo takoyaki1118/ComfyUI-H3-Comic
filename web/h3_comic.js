@@ -453,9 +453,11 @@ function setupPageEditor(node) {
       c.textAlign = "center"; c.textBaseline = "middle";
       c.fillStyle = "rgba(22,20,15,0.18)"; c.font = `bold ${big}px sans-serif`;
       c.fillText(p.order || "?", ct[0], ct[1]);
-      if (p.scene) {
-        c.fillStyle = "rgba(22,20,15,0.75)"; c.font = "21px sans-serif";
-        c.fillText(p.scene.slice(0, 14) + (p.scene.length > 14 ? "…" : ""), ct[0], ct[1] + big * 0.72);
+      const labelTxt = (p.play || p.scene || "").trim();
+      if (labelTxt) {
+        c.fillStyle = p.play ? "rgba(90,40,140,0.85)" : "rgba(22,20,15,0.75)";
+        c.font = "21px sans-serif";
+        c.fillText(labelTxt.slice(0, 14) + (labelTxt.length > 14 ? "…" : ""), ct[0], ct[1] + big * 0.72);
       }
     });
 
@@ -669,12 +671,24 @@ function setupPageEditor(node) {
     head.append(flags);
     insp.append(head);
 
-    const ta = el("textarea", { rows: "2", placeholder: "このコマの絵(状況・構図・表情)", style: fieldStyle({ width: "100%", resize: "vertical" }) });
+    // プレイ指示（エロ漫画の連続アクション向け・優先）
+    const playTa = el("textarea", {
+      rows: "2",
+      placeholder: "このコマのプレイ（例: 女性がペニスを舐める / 口内射精）",
+      style: fieldStyle({ width: "100%", resize: "vertical", borderColor: "#6b4c9a" }),
+    });
+    playTa.value = p.play || "";
+    playTa.oninput = () => { p.play = playTa.value; silentSave(); redraw(); };
+    playTa.onchange = () => commit();
+    playTa.onpointerdown = playTa.onkeydown = (e) => e.stopPropagation();
+    insp.append(el("div", { text: "プレイ指示（優先）", style: { fontSize: "11px", color: "#c4b5fd", marginBottom: "2px" } }), playTa);
+
+    const ta = el("textarea", { rows: "2", placeholder: "このコマの絵(状況・構図・表情) ※プレイと併用可", style: fieldStyle({ width: "100%", resize: "vertical" }) });
     ta.value = p.scene || "";
     ta.oninput = () => { p.scene = ta.value; silentSave(); redraw(); };
     ta.onchange = () => commit();
     ta.onpointerdown = ta.onkeydown = (e) => e.stopPropagation();
-    insp.append(ta);
+    insp.append(el("div", { text: "状況・構図（任意）", style: { fontSize: "11px", opacity: ".7", margin: "6px 0 2px" } }), ta);
 
     const mine = state.bubbles.map((b, i) => [b, i]).filter(([b]) => G.hitPanel(state.panels, [b.x, b.y]) === sel);
     for (const [b, bi] of mine) {
@@ -747,7 +761,13 @@ function setupPageEditor(node) {
     for (const [p, idx] of ordered) {
       const card = el("div", { style: { padding: "6px 8px", background: "#22252e", borderRadius: "6px", border: "1px solid #323642" } });
       card.append(el("div", { text: `コマ ${p.order}`, style: { fontWeight: "bold", marginBottom: "4px", color: "#93c5fd" } }));
-      const ta = el("textarea", { rows: "2", placeholder: "このコマの絵", style: fieldStyle({ width: "100%", resize: "vertical" }) });
+      const playTa = el("textarea", { rows: "1", placeholder: "プレイ指示（例: ペニスを舐める）", style: fieldStyle({ width: "100%", resize: "vertical", borderColor: "#6b4c9a" }) });
+      playTa.value = p.play || "";
+      playTa.oninput = () => { p.play = playTa.value; silentSave(); };
+      playTa.onchange = () => commit();
+      playTa.onpointerdown = playTa.onkeydown = (e) => e.stopPropagation();
+      card.append(playTa);
+      const ta = el("textarea", { rows: "2", placeholder: "このコマの絵（状況・構図）", style: fieldStyle({ width: "100%", resize: "vertical", marginTop: "4px" }) });
       ta.value = p.scene || "";
       ta.oninput = () => { p.scene = ta.value; silentSave(); };
       ta.onchange = () => commit();
@@ -795,7 +815,45 @@ function setupPageEditor(node) {
     langSel.onchange = () => { state.meta.promptLang = langSel.value; commit(); };
     langRow.append(langSel);
 
+    // ページ全体のプレイ内容（エロ漫画連続アクション向け）
+    const playWrap = el("div", { style: { display: "flex", flexDirection: "column", gap: "3px", padding: "8px", background: "#2a2438", borderRadius: "6px", border: "1px solid #5b4578" } });
+    playWrap.append(el("label", { text: "ページ全体のプレイ内容（最重要）", style: { fontWeight: "bold", color: "#e9d5ff" } }));
+    const playOverallTa = el("textarea", {
+      rows: "3",
+      placeholder: "例: フェラのしはじめから口内射精、顔面ぶっかけまでの連続シーン\n例: 正常位で徐々に激しくなり中出しで終わる",
+      style: fieldStyle({ width: "100%", resize: "vertical", borderColor: "#7c5cbf" }),
+    });
+    playOverallTa.value = state.meta.play_overall || "";
+    playOverallTa.oninput = () => { state.meta.play_overall = playOverallTa.value; silentSave(); };
+    playOverallTa.onchange = () => commit();
+    playOverallTa.onpointerdown = playOverallTa.onkeydown = (e) => e.stopPropagation();
+    playWrap.append(playOverallTa);
+
+    const intensityRow = el("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "4px" } });
+    intensityRow.append(el("span", { text: "描写強度:", style: { fontSize: "11.5px" } }));
+    const intSel = el("select", { style: fieldStyle() }, [
+      el("option", { text: "控えめ (soft)", value: "soft" }),
+      el("option", { text: "標準 (normal)", value: "normal" }),
+      el("option", { text: "露骨 (hard)", value: "hard" }),
+    ]);
+    intSel.value = state.meta.play_intensity || "normal";
+    intSel.onchange = () => { state.meta.play_intensity = intSel.value; commit(); };
+    intensityRow.append(intSel);
+    playWrap.append(intensityRow);
+
+    // キャラリファレンス固定スイッチ
+    const refRow = el("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "8px", padding: "6px 8px", background: "#1e3a2f", borderRadius: "6px", border: "1px solid #2d6a4f" } });
+    const refCb = el("input", { type: "checkbox" });
+    refCb.checked = state.meta.use_char_ref !== false;
+    refCb.onchange = () => { state.meta.use_char_ref = refCb.checked; commit(); };
+    refRow.append(
+      refCb,
+      el("span", { text: "キャラリファレンス固定（登場女性は参照キャラに統一）", style: { fontSize: "12px", color: "#b7f0d0" } })
+    );
+    playWrap.append(refRow);
+
     metaPane.append(
+      playWrap,
       langRow,
       mkArea("画風 (style)", "style", 2, "白黒、ペン画の線、スクリーントーン使用"),
       mkArea("キャラクター設定 (characters)", "characters", 4, "ミオ:高校2年女子、黒髪ボブ、赤いリボン、セーラー服。"),

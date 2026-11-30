@@ -138,6 +138,9 @@ def default_meta():
         "ref_notes": "",
         "promptLang": "ja",
         "customHeader": "",
+        "play_overall": "",          # ページ全体のプレイ内容（例: フェラのしはじめから口内射精まで）
+        "play_intensity": "normal",  # soft / normal / hard
+        "use_char_ref": True,        # ONなら登場女性は参照キャラに統一
     }
 
 
@@ -145,7 +148,7 @@ def default_data():
     m = 0.04
     return {
         "v": 2,
-        "panels": [{"pts": [[m, m], [1 - m, m], [1 - m, 1 - m], [m, 1 - m]], "scene": "", "order": 1, "bleed": False, "borderless": False}],
+        "panels": [{"pts": [[m, m], [1 - m, m], [1 - m, 1 - m], [m, 1 - m]], "scene": "", "play": "", "order": 1, "bleed": False, "borderless": False}],
         "bubbles": [],
         "manualOrder": False,
         "meta": default_meta(),
@@ -169,6 +172,10 @@ def parse_data(s):
     for p in d["panels"]:
         p["bleed"] = bool(p.get("bleed", False))
         p["borderless"] = bool(p.get("borderless", False))
+        if "play" not in p or not isinstance(p.get("play"), str):
+            p["play"] = ""
+        if "scene" not in p or not isinstance(p.get("scene"), str):
+            p["scene"] = ""
     if not all(isinstance(p.get("order"), int) for p in d["panels"]):
         k = 1
         for r in rows_of(d["panels"]):
@@ -331,6 +338,8 @@ def build_prompt(data, text_mode, style="", characters="", ref_notes="", ref_rol
     characters = characters.strip() if characters and characters.strip() else (meta.get("characters") or "")
     ref_notes = ref_notes.strip() if ref_notes and ref_notes.strip() else (meta.get("ref_notes") or "")
     custom_header = (meta.get("customHeader") or "").strip()
+    play_overall = (meta.get("play_overall") or "").strip()
+    play_intensity = (meta.get("play_intensity") or "normal").strip().lower()
 
     panels, bubbles = data["panels"], data["bubbles"]
     layout, where = describe_layout(panels, lang)
@@ -354,8 +363,51 @@ def build_prompt(data, text_mode, style="", characters="", ref_notes="", ref_rol
         out.append(("[Reference Roles]\n" if lang == "en" else "【参照画像の役割】\n") + "\n".join(refs))
     if characters.strip():
         out.append(("[Characters]\n" if lang == "en" else "【キャラクター】\n") + characters.strip())
+
+    # キャラリファレンス強制スイッチ
+    use_char_ref = bool(meta.get("use_char_ref", True))
+    if use_char_ref:
+        if lang == "en":
+            out.append(
+                "[Character Reference Lock]\n"
+                "All female characters that appear must match the appearance (face, hair, outfit, body type) "
+                "of the female reference image (<Picture 2> if provided). "
+                "All male characters must match the male reference (<Picture 3> if provided). "
+                "Do not invent a different face or hairstyle. Keep poses and actions as specified per panel."
+            )
+        else:
+            out.append(
+                "【キャラリファレンス固定】\n"
+                "登場する女性キャラクターはすべて女性参照画像（通常 <Picture 2>）の外見"
+                "（顔立ち・髪型・服装・体型）に統一する。"
+                "男性が登場する場合は男性参照（通常 <Picture 3>）に合わせる。"
+                "参照と違う顔・髪型を作らない。ポーズや行動は各コマの指定に従う。"
+            )
+
+    # ページ全体のプレイ内容（エロ漫画の連続アクション向け）
+    if play_overall:
+        if lang == "en":
+            intensity_note = {
+                "soft": "Keep the depiction relatively restrained.",
+                "hard": "Depict the sexual acts and fluids explicitly and clearly.",
+                "normal": "Depict the sexual acts clearly with visible contact and body state.",
+            }.get(play_intensity, "Depict the sexual acts clearly with visible contact and body state.")
+            out.append(f"[Overall Play Sequence]\n{play_overall}\n{intensity_note} "
+                       "Each panel shows a distinct frozen moment of the continuous action. "
+                       "Keep character appearance consistent across all panels using the reference images.")
+        else:
+            intensity_note = {
+                "soft": "描写は比較的控えめに。",
+                "hard": "性行為と液体を明確かつ露骨に描写する。",
+                "normal": "接触点・体の向き・液体の状態をはっきり描く。",
+            }.get(play_intensity, "接触点・体の向き・液体の状態をはっきり描く。")
+            out.append(f"【ページ全体のプレイ】\n{play_overall}\n"
+                       f"{intensity_note} 各コマはその連続動作の中の明確な一瞬を描く。"
+                       "キャラクターの外見は参照画像に合わせて全コマで一貫させる。")
+
     out.append(("[Layout]\n" if lang == "en" else "【レイアウト】\n") + layout)
 
+    # 各コマの内容：play があれば優先し、scene を補足として使う
     scenes = []
     for i in order:
         p = panels[i]
@@ -365,8 +417,33 @@ def build_prompt(data, text_mode, style="", characters="", ref_notes="", ref_rol
         if p.get("borderless"):
             flags.append("borderless" if lang == "en" else "枠線なし")
         fstr = f"[{'/'.join(flags)}] " if flags else ""
-        s = (p.get("scene") or "").strip() or ("(Draw naturally following the story)" if lang == "en" else "(状況の指定なし。物語の流れに合わせて描く)")
-        scenes.append(f"Panel {num[i]} ({where[i]}): {fstr}{s}" if lang == "en" else f"コマ{num[i]}({where[i]}):{fstr}{s}")
+
+        play = (p.get("play") or "").strip()
+        scene = (p.get("scene") or "").strip()
+
+        if play and scene:
+            content = f"{play}。{scene}" if lang != "en" else f"{play}. {scene}"
+        elif play:
+            content = play
+        elif scene:
+            content = scene
+        else:
+            if play_overall:
+                content = ("(Continue the overall play sequence naturally)" if lang == "en"
+                           else "(全体のプレイの流れに合わせて自然に描く)")
+            else:
+                content = ("(Draw naturally following the story)" if lang == "en"
+                           else "(状況の指定なし。物語の流れに合わせて描く)")
+
+        # エロ向けの物理的な描写を促す短いヒント
+        if play or play_overall:
+            if lang == "en":
+                content += " Show clear body orientation, contact points, hands, and visible fluids or clothing state."
+            else:
+                content += " 体の向き・接触点・手の位置・衣服の状態・液体があれば明確に描く。"
+
+        scenes.append(f"Panel {num[i]} ({where[i]}): {fstr}{content}" if lang == "en"
+                      else f"コマ{num[i]}({where[i]}):{fstr}{content}")
     out.append(("[Panel Scenes]\n" if lang == "en" else "【各コマの絵】\n") + "\n".join(scenes))
 
     per = {}

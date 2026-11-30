@@ -246,8 +246,8 @@ function _applySplit(data, idx, [A, B]) {
   const cuts = A.filter((a) => B.some((b) => dist(a, b) < EPS));
   const baseFlags = { bleed: !!p.bleed, borderless: !!p.borderless };
   data.panels.splice(idx, 1,
-    { pts: A, scene: p.scene || "", ...baseFlags },
-    { pts: B, scene: "", ...baseFlags }
+    { pts: A, scene: p.scene || "", play: p.play || "", ...baseFlags },
+    { pts: B, scene: "", play: "", ...baseFlags }
   );
   for (const c of cuts) insertVertexOnEdges(data.panels, c, new Set([idx, idx + 1]));
   data.manualOrder = false;
@@ -288,7 +288,7 @@ export function mergePanels(data, i1, i2) {
   const keep = Math.min(i1, i2), drop = Math.max(i1, i2);
   data.panels[keep] = {
     pts: mergedPts,
-    scene: mergedScene,
+    scene: mergedScene, play: [p1.play, p2.play].filter(s => s && s.trim()).join(" "),
     bleed: !!(p1.bleed || p2.bleed),
     borderless: !!(p1.borderless && p2.borderless),
   };
@@ -406,6 +406,8 @@ export function buildPromptPreview(data, textMode = TEXT_MODES[0], refRoles = []
   const characters = meta.characters || "";
   const refNotes = meta.ref_notes || "";
   const customHeader = meta.customHeader || "";
+  const playOverall = (meta.play_overall || "").trim();
+  const playIntensity = (meta.play_intensity || "normal").toLowerCase();
 
   const panels = data.panels, bubbles = data.bubbles || [];
   const rows = rowsOf(panels);
@@ -438,6 +440,34 @@ export function buildPromptPreview(data, textMode = TEXT_MODES[0], refRoles = []
   if (refNotes.trim()) refs.push(refNotes.trim());
   if (refs.length) out.push((lang === "en" ? "[Reference Roles]\n" : "【参照画像の役割】\n") + refs.join("\n"));
   if (characters.trim()) out.push((lang === "en" ? "[Characters]\n" : "【キャラクター】\n") + characters.trim());
+
+  const useCharRef = meta.use_char_ref !== false;
+  if (useCharRef) {
+    if (lang === "en") {
+      out.push("[Character Reference Lock]\nAll female characters that appear must match the appearance (face, hair, outfit, body type) of the female reference image (<Picture 2> if provided). All male characters must match the male reference (<Picture 3> if provided). Do not invent a different face or hairstyle. Keep poses and actions as specified per panel.");
+    } else {
+      out.push("【キャラリファレンス固定】\n登場する女性キャラクターはすべて女性参照画像（通常 <Picture 2>）の外見（顔立ち・髪型・服装・体型）に統一する。男性が登場する場合は男性参照（通常 <Picture 3>）に合わせる。参照と違う顔・髪型を作らない。ポーズや行動は各コマの指定に従う。");
+    }
+  }
+
+  if (playOverall) {
+    if (lang === "en") {
+      const intensityNote = {
+        soft: "Keep the depiction relatively restrained.",
+        hard: "Depict the sexual acts and fluids explicitly and clearly.",
+        normal: "Depict the sexual acts clearly with visible contact and body state.",
+      }[playIntensity] || "Depict the sexual acts clearly with visible contact and body state.";
+      out.push(`[Overall Play Sequence]\n${playOverall}\n${intensityNote} Each panel shows a distinct frozen moment of the continuous action. Keep character appearance consistent across all panels using the reference images.`);
+    } else {
+      const intensityNote = {
+        soft: "描写は比較的控えめに。",
+        hard: "性行為と液体を明確かつ露骨に描写する。",
+        normal: "接触点・体の向き・液体の状態をはっきり描く。",
+      }[playIntensity] || "接触点・体の向き・液体の状態をはっきり描く。";
+      out.push(`【ページ全体のプレイ】\n${playOverall}\n${intensityNote} 各コマはその連続動作の中の明確な一瞬を描く。キャラクターの外見は参照画像に合わせて全コマで一貫させる。`);
+    }
+  }
+
   out.push((lang === "en" ? "[Layout]\n" : "【レイアウト】\n") + layoutLines.join("\n"));
 
   const scenes = order.map((i) => {
@@ -446,8 +476,23 @@ export function buildPromptPreview(data, textMode = TEXT_MODES[0], refRoles = []
     if (p.bleed) flags.push(lang === "en" ? "bleed to page edge" : "断ち切り");
     if (p.borderless) flags.push(lang === "en" ? "borderless" : "枠線なし");
     const fStr = flags.length ? `[${flags.join("/")}] ` : "";
-    const s = (p.scene || "").trim() || (lang === "en" ? "(Draw naturally following the story)" : "(状況の指定なし。物語の流れに合わせて描く)");
-    return lang === "en" ? `Panel ${p.order} (${where[i]}): ${fStr}${s}` : `コマ${p.order}(${where[i]}):${fStr}${s}`;
+
+    const play = (p.play || "").trim();
+    const scene = (p.scene || "").trim();
+    let content;
+    if (play && scene) content = lang === "en" ? `${play}. ${scene}` : `${play}。${scene}`;
+    else if (play) content = play;
+    else if (scene) content = scene;
+    else if (playOverall) content = lang === "en" ? "(Continue the overall play sequence naturally)" : "(全体のプレイの流れに合わせて自然に描く)";
+    else content = lang === "en" ? "(Draw naturally following the story)" : "(状況の指定なし。物語の流れに合わせて描く)";
+
+    if (play || playOverall) {
+      content += lang === "en"
+        ? " Show clear body orientation, contact points, hands, and visible fluids or clothing state."
+        : " 体の向き・接触点・手の位置・衣服の状態・液体があれば明確に描く。";
+    }
+
+    return lang === "en" ? `Panel ${p.order} (${where[i]}): ${fStr}${content}` : `コマ${p.order}(${where[i]}):${fStr}${content}`;
   });
   out.push((lang === "en" ? "[Panel Scenes]\n" : "【各コマの絵】\n") + scenes.join("\n"));
 
@@ -487,7 +532,7 @@ function gridPreset(rows, margin = 0.04) {
     let x = margin;
     for (const c of r.cols) {
       const w = (W * c) / sumW;
-      panels.push({ pts: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], scene: "", bleed: false, borderless: false });
+      panels.push({ pts: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], scene: "", play: "", bleed: false, borderless: false });
       x += w;
     }
     y += h;
@@ -502,9 +547,9 @@ export const PRESETS = {
   "斜め3段": () => {
     const m = 0.04, r = 1 - m;
     return [
-      { pts: [[m, m], [r, m], [r, 0.36], [m, 0.30]], scene: "", bleed: false, borderless: false },
-      { pts: [[m, 0.30], [r, 0.36], [r, 0.66], [m, 0.72]], scene: "", bleed: false, borderless: false },
-      { pts: [[m, 0.72], [r, 0.66], [r, r], [m, r]], scene: "", bleed: false, borderless: false },
+      { pts: [[m, m], [r, m], [r, 0.36], [m, 0.30]], scene: "", play: "", bleed: false, borderless: false },
+      { pts: [[m, 0.30], [r, 0.36], [r, 0.66], [m, 0.72]], scene: "", play: "", bleed: false, borderless: false },
+      { pts: [[m, 0.72], [r, 0.66], [r, r], [m, r]], scene: "", play: "", bleed: false, borderless: false },
     ];
   },
   "1コマ": () => gridPreset([{ h: 1, cols: [1] }]),
@@ -516,11 +561,15 @@ export function defaultMeta() {
     ref_notes: "",
     promptLang: "ja",
     customHeader: "",
+    play_overall: "",
+    play_intensity: "normal",
+    use_char_ref: true,
   };
 }
 export function makePreset(name) {
   const f = PRESETS[name] || PRESETS["3段 2-1-3 (テスト用)"];
-  const d = { v: 2, panels: f(), bubbles: [], manualOrder: false, meta: defaultMeta() };
+  const panels = f().map((p) => ({ ...p, play: p.play || "" }));
+  const d = { v: 2, panels, bubbles: [], manualOrder: false, meta: defaultMeta() };
   autoOrder(d.panels);
   return d;
 }
@@ -531,7 +580,12 @@ export function parseData(str) {
         d.panels.every((p) => Array.isArray(p.pts) && p.pts.length >= 3)) {
       d.bubbles = Array.isArray(d.bubbles) ? d.bubbles : [];
       d.meta = Object.assign(defaultMeta(), d.meta || {});
-      d.panels.forEach((p) => { p.bleed = !!p.bleed; p.borderless = !!p.borderless; });
+      d.panels.forEach((p) => {
+        p.bleed = !!p.bleed;
+        p.borderless = !!p.borderless;
+        if (typeof p.play !== "string") p.play = "";
+        if (typeof p.scene !== "string") p.scene = "";
+      });
       if (!d.panels.every((p) => Number.isInteger(p.order))) autoOrder(d.panels);
       return d;
     }

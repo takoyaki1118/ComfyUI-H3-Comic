@@ -91,7 +91,7 @@ class H3CharacterRegionPicker:
                 "image": (sorted(files), {"image_upload": True}),
                 "mode": (["crop (領域だけ切り出す)", "whole_page (ページ全体+領域を指示)"], {"default": "crop (領域だけ切り出す)"}),
                 "picture_number": ("INT", {"default": 2, "min": 1, "max": 16}),
-                "character_name": ("STRING", {"default": "キャラクター"}),
+                "character_name": ("STRING", {"default": "女性キャラ"}),
                 "note": ("STRING", {"multiline": False, "default": ""}),
                 "crop_json": ("STRING", {"multiline": False, "default": ""}),
             }
@@ -162,13 +162,109 @@ class H3LetteringOverlay:
         return (torch.cat(outs, dim=0),)
 
 
+class H3ComicImageBundle:
+    """H3向け画像スロット整理ノード。
+    layout + キャラ参照を常に Picture1/2/3 の固定順に並べ、プロンプトとセットで出力する。
+    参照が無いスロットは薄いプレースホルダ画像を入れる（H3は無視可能）。
+    配線を一度繋げば差し替え時に繋ぎ直す必要がない。
+    """
+    CATEGORY = "H3 Comic"
+    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING")
+    RETURN_NAMES = ("picture_1_layout", "picture_2_female", "picture_3_male", "prompt")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "layout_image": ("IMAGE",),
+                "prompt": ("STRING", {"forceInput": True}),
+            },
+            "optional": {
+                "ref_female": ("IMAGE",),
+                "ref_male": ("IMAGE",),
+                "female_name": ("STRING", {"default": "女性キャラ"}),
+                "male_name": ("STRING", {"default": "男性キャラ"}),
+                "append_role_text": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    @staticmethod
+    def _placeholder(ref_w, ref_h, label=""):
+        """参照サイズに合わせた薄いプレースホルダ。"""
+        img = Image.new("RGB", (max(64, ref_w), max(64, ref_h)), (245, 245, 248))
+        if label:
+            try:
+                from PIL import ImageDraw
+                dr = ImageDraw.Draw(img)
+                dr.text((12, 12), label, fill=(180, 180, 190))
+            except Exception:
+                pass
+        return img
+
+    @staticmethod
+    def _first_pil(t):
+        if t is None:
+            return None
+        # batch の先頭だけ使う
+        a = (t[0].clamp(0, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
+        return Image.fromarray(a[..., :3])
+
+    def run(self, layout_image, prompt, ref_female=None, ref_male=None,
+            female_name="女性キャラ", male_name="男性キャラ", append_role_text=True):
+        layout = self._first_pil(layout_image)
+        W, H = layout.size
+
+        female = self._first_pil(ref_female) if ref_female is not None else None
+        male = self._first_pil(ref_male) if ref_male is not None else None
+
+        if female is None:
+            female = self._placeholder(W, H, "(no female ref)")
+        if male is None:
+            male = self._placeholder(W, H, "(no male ref)")
+
+        # プロンプトに役割文を自動追記（既に Picture 2/3 が書かれていなければ）
+        p = prompt or ""
+        if append_role_text and ("【参照画像の役割】" not in p and "[Reference Roles]" not in p):
+            extras = []
+            if ref_female is not None and "<Picture 2>" not in p:
+                extras.append(
+                    f"<Picture 2>は{female_name or '女性キャラ'}の参照画像。"
+                    "顔立ち・髪型・服装・体型を全コマの女性に維持する。参照のポーズ・背景・線の太さはコピーしない。"
+                )
+            if ref_male is not None and "<Picture 3>" not in p:
+                extras.append(
+                    f"<Picture 3>は{male_name or '男性キャラ'}の参照画像。"
+                    "顔立ち・髪型・服装・体型を全コマの男性に維持する。参照のポーズ・背景・線の太さはコピーしない。"
+                )
+            if extras:
+                block = "【参照画像の役割】\n" + "\n".join(extras)
+                # 【用途】ブロックの直後に挿入
+                marker = "【用途】"
+                idx = p.find(marker)
+                if idx >= 0:
+                    # 次の空行区切りまでスキップ
+                    end = p.find("\n\n", idx)
+                    if end < 0:
+                        end = len(p)
+                    else:
+                        end += 2
+                    p = p[:end] + block + "\n\n" + p[end:]
+                else:
+                    p = block + "\n\n" + p
+
+        return (_to_tensor(layout), _to_tensor(female), _to_tensor(male), p)
+
+
 NODE_CLASS_MAPPINGS = {
     "H3ComicPageEditor": H3ComicPageEditor,
     "H3CharacterRegionPicker": H3CharacterRegionPicker,
     "H3LetteringOverlay": H3LetteringOverlay,
+    "H3ComicImageBundle": H3ComicImageBundle,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ComicPageEditor": "H3 Comic: Page Editor v2 (コマ割り/セリフ/マスク)",
     "H3CharacterRegionPicker": "H3 Comic: Character Region Picker v2 (人物領域)",
     "H3LetteringOverlay": "H3 Comic: Lettering Overlay v2 (写植)",
+    "H3ComicImageBundle": "H3 Comic: Image Bundle (H3用 画像整理 Picture1/2/3)",
 }
