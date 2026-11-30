@@ -1,0 +1,160 @@
+import json
+import os
+
+import numpy as np
+import torch
+from PIL import Image, ImageOps
+
+import folder_paths
+
+from . import core
+
+
+def _to_tensor(img):
+    return torch.from_numpy(np.asarray(img.convert("RGB")).astype(np.float32) / 255.0)[None,]
+
+
+def _to_pil(t):
+    a = (t[0].clamp(0, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
+    return Image.fromarray(a[..., :3])
+
+
+class H3ComicPageEditor:
+    """ビジュアルエディタ付き: コマ割り・各コマの状況・セリフ位置 → 枠線画像 + H3用プロンプト"""
+    CATEGORY = "H3 Comic"
+    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE", "STRING", "INT", "INT", "STRING")
+    RETURN_NAMES = ("layout_image", "prompt", "width", "height", "data_json")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "page_size": (list(core.PAGE_SIZES.keys()), {"default": "B5 (182x257)"}),
+                "output_area": (list(core.AREAS.keys()), {"default": "4K"}),
+                "gutter": ("FLOAT", {"default": 0.014, "min": 0.0, "max": 0.08, "step": 0.001}),
+                "frame_line": ("FLOAT", {"default": 0.0025, "min": 0.0005, "max": 0.01, "step": 0.0005}),
+                "text_mode": (core.TEXT_MODES, {"default": core.TEXT_MODES[0]}),
+                "style": ("STRING", {"multiline": True, "default": "白黒、ペン画の線、スクリーントーン使用"}),
+                "characters": ("STRING", {"multiline": True, "default": ""}),
+                "ref_notes": ("STRING", {"multiline": True, "default": ""}),
+                "data_json": ("STRING", {"multiline": True, "default": ""}),
+            },
+            "optional": {
+                "ref_roles_1": ("STRING", {"forceInput": True}),
+                "ref_roles_2": ("STRING", {"forceInput": True}),
+                "ref_roles_3": ("STRING", {"forceInput": True}),
+            },
+        }
+
+    def run(self, page_size, output_area, gutter, frame_line, text_mode, style, characters, ref_notes,
+            data_json, ref_roles_1=None, ref_roles_2=None, ref_roles_3=None):
+        data = core.parse_data(data_json)
+        W, H = core.size_for(page_size, output_area)
+        img = core.render_frames(data["panels"], W, H, gutter, frame_line)
+        prompt = core.build_prompt(data, text_mode, style, characters, ref_notes,
+                                   [ref_roles_1, ref_roles_2, ref_roles_3])
+        return (_to_tensor(img), prompt, W, H, json.dumps(data, ensure_ascii=False))
+
+
+class H3CharacterRegionPicker:
+    """画像上で人物の領域をドラッグ指定 → クロップ画像 + 参照の役割文(<Picture N>つき)"""
+    CATEGORY = "H3 Comic"
+    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("reference_image", "role_text")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        d = folder_paths.get_input_directory()
+        files = [f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))]
+        try:
+            files = folder_paths.filter_files_content_types(files, ["image"])
+        except Exception:
+            files = [f for f in files if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp"))]
+        return {
+            "required": {
+                "image": (sorted(files), {"image_upload": True}),
+                "mode": (["crop (領域だけ切り出す)", "whole_page (ページ全体+領域を指示)"], {"default": "crop (領域だけ切り出す)"}),
+                "picture_number": ("INT", {"default": 2, "min": 1, "max": 16}),
+                "character_name": ("STRING", {"default": "キャラクター"}),
+                "note": ("STRING", {"multiline": True, "default": ""}),
+                "crop_json": ("STRING", {"multiline": False, "default": ""}),
+            }
+        }
+
+    @staticmethod
+    def _region_name(r):
+        cx, cy = r["x"] + r["w"] / 2, r["y"] + r["h"] / 2
+        h = "左" if cx < 0.34 else "右" if cx > 0.66 else "中央"
+        v = "上" if cy < 0.34 else "下" if cy > 0.66 else "中段"
+        return "中央" if (h == "中央" and v == "中段") else (h + v if h != "中央" else v + "部中央")
+
+    def run(self, image, mode, picture_number, character_name, note, crop_json):
+        path = folder_paths.get_annotated_filepath(image)
+        img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+        W, H = img.size
+        try:
+            r = json.loads(crop_json)
+            r = {k: float(r[k]) for k in ("x", "y", "w", "h")}
+            if r["w"] <= 0 or r["h"] <= 0:
+                raise ValueError
+        except Exception:
+            r = None
+        name = (character_name or "キャラクター").strip()
+        feat = f"特徴:{note.strip()}。" if note.strip() else ""
+        n = picture_number
+        if mode.startswith("crop"):
+            if r:
+                box = (round(r["x"] * W), round(r["y"] * H), round((r["x"] + r["w"]) * W), round((r["y"] + r["h"]) * H))
+                if box[2] - box[0] >= 8 and box[3] - box[1] >= 8:
+                    img = img.crop(box)
+            role = (f"<Picture {n}>は{name}の参照画像。{feat}顔立ち・髪型・服装・体型を全コマで維持する。"
+                    "参照画像の背景・ポーズ・線の太さはコピーしない。")
+        else:
+            where = f"ページの{self._region_name(r)}にいる人物" if r else "ページ内の人物"
+            role = (f"<Picture {n}>は実際のマンガページ。{where}「{name}」の外見(顔立ち・髪型・服装・体型)だけを"
+                    f"同一人物の参照にする。{feat}このページのコマ割り・吹き出し・文字・背景・構図はコピーしない。")
+        return (_to_tensor(img), role)
+
+
+class H3LetteringOverlay:
+    """エディタで置いたセリフ位置に縦書きで写植(吹き出し・擬音・ナレーション)"""
+    CATEGORY = "H3 Comic"
+    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "data_json": ("STRING", {"forceInput": True}),
+                "font_path": ("STRING", {"default": ""}),
+                "font_size_ratio": ("FLOAT", {"default": 0.022, "min": 0.008, "max": 0.08, "step": 0.001}),
+                "max_chars_per_column": ("INT", {"default": 8, "min": 2, "max": 20}),
+                "draw_bubble": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    def run(self, image, data_json, font_path, font_size_ratio, max_chars_per_column, draw_bubble):
+        data = core.parse_data(data_json)
+        outs = []
+        for i in range(image.shape[0]):
+            pil = core.letter_page(_to_pil(image[i:i + 1]), data, font_path, font_size_ratio,
+                                   max_chars_per_column, draw_bubble)
+            outs.append(_to_tensor(pil))
+        return (torch.cat(outs, dim=0),)
+
+
+NODE_CLASS_MAPPINGS = {
+    "H3ComicPageEditor": H3ComicPageEditor,
+    "H3CharacterRegionPicker": H3CharacterRegionPicker,
+    "H3LetteringOverlay": H3LetteringOverlay,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3ComicPageEditor": "H3 Comic: Page Editor (コマ割り/セリフ位置)",
+    "H3CharacterRegionPicker": "H3 Comic: Character Region Picker (人物領域)",
+    "H3LetteringOverlay": "H3 Comic: Lettering Overlay (写植)",
+}
