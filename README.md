@@ -36,3 +36,24 @@ bash tests/run_all.sh
 - Image Bundle: 未接続参照は 8x8 極小ダミー。プロンプトから未使用 Picture 言及を自動除去
 - Page Editor: 拡大編集モーダルでキャンバスが広がるよう修正
 - Character Picker: ネイティブ画像プレビューを縮小、カスタムキャンバスを大きく
+
+### v0.2.4: H3 Comic Character Replace
+
+既存のマンガ1ページ画像のキャラを参照画像の外見に差し替えるノード。
+
+**入力**
+- `source_page`: 差し替え元のマンガページ
+- `ref_female` / `ref_male`: キャラ参照（任意）
+- `keep_bubbles` / `keep_poses`: 吹き出し・ポーズ維持
+- `style_hint` / `extra_instruction`: 画風・追加指示
+
+**出力（Image Bundle と同じ並び）**
+- `picture_1_page` / `picture_2_female` / `picture_3_male` / `prompt`
+- 未接続参照は 8x8 ダミー、プロンプトからも除外
+
+**配線例**
+```
+元ページ画像 ──→ Character Replace ─→ picture_1/2/3 + prompt ─→ H3-Image
+女性参照 ──────→ ref_female ┘
+男性参照 ──────→ ref_male ──┘
+```

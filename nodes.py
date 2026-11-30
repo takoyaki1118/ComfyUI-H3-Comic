@@ -261,15 +261,146 @@ class H3ComicImageBundle:
         return (_to_tensor(layout), _to_tensor(female), _to_tensor(male), p)
 
 
+
+class H3ComicCharacterReplace:
+    """既存のマンガ1ページ画像のキャラを、参照画像の外見に差し替えるための
+    H3-Image 編集プロンプトを生成する。
+
+    Picture 1 = 元ページ（構図・ポーズ・コマ割りを維持）
+    Picture 2 = 女性参照（任意）
+    Picture 3 = 男性参照（任意）
+
+    Image Bundle と同様に、未接続参照は 8x8 ダミー + プロンプトから除外。
+    """
+    CATEGORY = "H3 Comic"
+    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING")
+    RETURN_NAMES = ("picture_1_page", "picture_2_female", "picture_3_male", "prompt")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "source_page": ("IMAGE",),
+                "keep_bubbles": ("BOOLEAN", {"default": True}),
+                "keep_poses": ("BOOLEAN", {"default": True}),
+                "style_hint": ("STRING", {
+                    "default": "白黒、ペン画の線、スクリーントーン使用",
+                    "multiline": False,
+                }),
+            },
+            "optional": {
+                "ref_female": ("IMAGE",),
+                "ref_male": ("IMAGE",),
+                "female_name": ("STRING", {"default": "女性キャラ"}),
+                "male_name": ("STRING", {"default": "男性キャラ"}),
+                "female_note": ("STRING", {"default": "", "multiline": False}),
+                "male_note": ("STRING", {"default": "", "multiline": False}),
+                "extra_instruction": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                }),
+            },
+        }
+
+    @staticmethod
+    def _tiny_dummy():
+        return Image.new("RGB", (8, 8), (128, 128, 128))
+
+    @staticmethod
+    def _first_pil(t):
+        if t is None:
+            return None
+        a = (t[0].clamp(0, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
+        return Image.fromarray(a[..., :3])
+
+    def run(self, source_page, keep_bubbles=True, keep_poses=True, style_hint="",
+            ref_female=None, ref_male=None,
+            female_name="女性キャラ", male_name="男性キャラ",
+            female_note="", male_note="", extra_instruction=""):
+        page = self._first_pil(source_page)
+        has_female = ref_female is not None
+        has_male = ref_male is not None
+        female = self._first_pil(ref_female) if has_female else self._tiny_dummy()
+        male = self._first_pil(ref_male) if has_male else self._tiny_dummy()
+
+        parts = []
+        parts.append(
+            "【用途】既存の日本の白黒漫画ページのキャラクター差し替え編集。"
+            "<Picture 1>は元のマンガページ。"
+            "コマ割り・枠線・各コマの構図・カメラアングル・背景は完全に維持する。"
+        )
+
+        # 参照役割
+        role_lines = []
+        role_lines.append("<Picture 1>は差し替え元のマンガページ。レイアウトと構図の基準にする。")
+        if has_female:
+            feat = f"特徴:{female_note.strip()}。" if (female_note or "").strip() else ""
+            role_lines.append(
+                f"<Picture 2>は「{female_name or '女性キャラ'}」の外見参照。{feat}"
+                "顔立ち・髪型・服装・体型のみを、ページ内の女性キャラクター全員に適用する。"
+                "参照のポーズ・背景・線の太さ・表情はそのままコピーしない。"
+            )
+        if has_male:
+            feat = f"特徴:{male_note.strip()}。" if (male_note or "").strip() else ""
+            role_lines.append(
+                f"<Picture 3>は「{male_name or '男性キャラ'}」の外見参照。{feat}"
+                "顔立ち・髪型・服装・体型のみを、ページ内の男性キャラクター全員に適用する。"
+                "参照のポーズ・背景・線の太さ・表情はそのままコピーしない。"
+            )
+        parts.append("【参照画像の役割】\n" + "\n".join(role_lines))
+
+        # 変更内容
+        change = [
+            "ページ内の人物の外見（顔・髪・体型・服装のデザイン）だけを参照に合わせて差し替える。",
+        ]
+        if keep_poses:
+            change.append(
+                "各人物のポーズ・手足の位置・視線方向・体の向き・接触関係・衣服の乱れ方・"
+                "液体や小物の状態は元ページのまま残す。"
+            )
+        else:
+            change.append("ポーズは自然に調整してよいが、コマの構図と読み順は崩さない。")
+        if keep_bubbles:
+            change.append(
+                "吹き出しの形・位置・しっぽの向きは維持する。中の文字も変えない。"
+                "擬音やナレーション枠も元のまま残す。"
+            )
+        else:
+            change.append("吹き出しと文字は描かなくてよい。")
+        if not has_female and not has_male:
+            change.append("（参照画像が未接続のため、外見の差し替え指示は最小限にする）")
+        elif has_female and not has_male:
+            change.append(f"女性はすべて「{female_name or '女性キャラ'}」の外見に統一する。男性がいる場合は元ページの男性外見を維持する。")
+        elif has_male and not has_female:
+            change.append(f"男性はすべて「{male_name or '男性キャラ'}」の外見に統一する。女性がいる場合は元ページの女性外見を維持する。")
+        else:
+            change.append(
+                f"女性は「{female_name or '女性キャラ'}」、男性は「{male_name or '男性キャラ'}」の外見にそれぞれ統一する。"
+            )
+        parts.append("【変更内容】\n" + "\n".join(change))
+
+        if (extra_instruction or "").strip():
+            parts.append("【追加指示】\n" + extra_instruction.strip())
+
+        style = (style_hint or "").strip() or "白黒、ペン画の線、スクリーントーン使用"
+        parts.append("【画風】" + style + "。元ページの線の太さ・トーンの使い方に近づける。")
+
+        prompt = "\n\n".join(parts)
+        return (_to_tensor(page), _to_tensor(female), _to_tensor(male), prompt)
+
+
 NODE_CLASS_MAPPINGS = {
     "H3ComicPageEditor": H3ComicPageEditor,
     "H3CharacterRegionPicker": H3CharacterRegionPicker,
     "H3LetteringOverlay": H3LetteringOverlay,
     "H3ComicImageBundle": H3ComicImageBundle,
+    "H3ComicCharacterReplace": H3ComicCharacterReplace,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ComicPageEditor": "H3 Comic: Page Editor v2 (コマ割り/セリフ/マスク)",
     "H3CharacterRegionPicker": "H3 Comic: Character Region Picker v2 (人物領域)",
     "H3LetteringOverlay": "H3 Comic: Lettering Overlay v2 (写植)",
     "H3ComicImageBundle": "H3 Comic: Image Bundle (H3用 画像整理 Picture1/2/3)",
+    "H3ComicCharacterReplace": "H3 Comic: Character Replace (既存ページのキャラ差し替え)",
 }
