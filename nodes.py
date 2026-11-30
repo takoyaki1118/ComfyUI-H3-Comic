@@ -14,17 +14,22 @@ def _to_tensor(img):
     return torch.from_numpy(np.asarray(img.convert("RGB")).astype(np.float32) / 255.0)[None,]
 
 
+def _to_mask_tensor(mask_imgs):
+    arrs = [np.asarray(m.convert("L")).astype(np.float32) / 255.0 for m in mask_imgs]
+    return torch.from_numpy(np.stack(arrs, axis=0))
+
+
 def _to_pil(t):
     a = (t[0].clamp(0, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
     return Image.fromarray(a[..., :3])
 
 
 class H3ComicPageEditor:
-    """ビジュアルエディタ付き: コマ割り・各コマの状況・セリフ位置 → 枠線画像 + H3用プロンプト"""
+    """v2 ビジュアルエディタ付き: コマ割り・脚本・キャラ設定 → 枠線画像 + プロンプト + 各コマ/吹き出しMASK"""
     CATEGORY = "H3 Comic"
     FUNCTION = "run"
-    RETURN_TYPES = ("IMAGE", "STRING", "INT", "INT", "STRING")
-    RETURN_NAMES = ("layout_image", "prompt", "width", "height", "data_json")
+    RETURN_TYPES = ("IMAGE", "STRING", "INT", "INT", "STRING", "MASK", "MASK")
+    RETURN_NAMES = ("layout_image", "prompt", "width", "height", "data_json", "panel_masks", "bubble_mask")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -32,33 +37,42 @@ class H3ComicPageEditor:
             "required": {
                 "page_size": (list(core.PAGE_SIZES.keys()), {"default": "B5 (182x257)"}),
                 "output_area": (list(core.AREAS.keys()), {"default": "4K"}),
-                "gutter": ("FLOAT", {"default": 0.014, "min": 0.0, "max": 0.08, "step": 0.001}),
+                "gutter_x": ("FLOAT", {"default": 0.014, "min": 0.0, "max": 0.08, "step": 0.001}),
+                "gutter_y": ("FLOAT", {"default": 0.020, "min": 0.0, "max": 0.08, "step": 0.001}),
                 "frame_line": ("FLOAT", {"default": 0.0025, "min": 0.0005, "max": 0.01, "step": 0.0005}),
                 "text_mode": (core.TEXT_MODES, {"default": core.TEXT_MODES[0]}),
-                "style": ("STRING", {"multiline": True, "default": "白黒、ペン画の線、スクリーントーン使用"}),
-                "characters": ("STRING", {"multiline": True, "default": ""}),
-                "ref_notes": ("STRING", {"multiline": True, "default": ""}),
-                "data_json": ("STRING", {"multiline": True, "default": ""}),
+                "data_json": ("STRING", {"multiline": False, "default": ""}),
             },
             "optional": {
                 "ref_roles_1": ("STRING", {"forceInput": True}),
                 "ref_roles_2": ("STRING", {"forceInput": True}),
                 "ref_roles_3": ("STRING", {"forceInput": True}),
+                "script_text": ("STRING", {"forceInput": True}),
+                "style_override": ("STRING", {"forceInput": True}),
+                "characters_override": ("STRING", {"forceInput": True}),
+                "ref_notes_override": ("STRING", {"forceInput": True}),
             },
         }
 
-    def run(self, page_size, output_area, gutter, frame_line, text_mode, style, characters, ref_notes,
-            data_json, ref_roles_1=None, ref_roles_2=None, ref_roles_3=None):
+    def run(self, page_size, output_area, gutter_x, gutter_y, frame_line, text_mode, data_json,
+            ref_roles_1=None, ref_roles_2=None, ref_roles_3=None, script_text=None,
+            style_override="", characters_override="", ref_notes_override=""):
         data = core.parse_data(data_json)
+        if script_text:
+            core.apply_script_text(data, script_text)
         W, H = core.size_for(page_size, output_area)
-        img = core.render_frames(data["panels"], W, H, gutter, frame_line)
-        prompt = core.build_prompt(data, text_mode, style, characters, ref_notes,
-                                   [ref_roles_1, ref_roles_2, ref_roles_3])
-        return (_to_tensor(img), prompt, W, H, json.dumps(data, ensure_ascii=False))
+        img = core.render_frames(data["panels"], W, H, gutter_x, frame_line, gutter_y)
+        prompt = core.build_prompt(
+            data, text_mode, style_override or "", characters_override or "", ref_notes_override or "",
+            [ref_roles_1, ref_roles_2, ref_roles_3]
+        )
+        p_masks = _to_mask_tensor(core.render_panel_masks(data["panels"], W, H, gutter_x, gutter_y))
+        b_mask = _to_mask_tensor([core.render_bubble_mask(data["bubbles"], W, H)])
+        return (_to_tensor(img), prompt, W, H, json.dumps(data, ensure_ascii=False), p_masks, b_mask)
 
 
 class H3CharacterRegionPicker:
-    """画像上で人物の領域をドラッグ指定 → クロップ画像 + 参照の役割文(<Picture N>つき)"""
+    """画像上で人物の領域をズーム/ドラッグ指定 → クロップ画像 + 参照の役割文(<Picture N>つき)"""
     CATEGORY = "H3 Comic"
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "STRING")
@@ -78,7 +92,7 @@ class H3CharacterRegionPicker:
                 "mode": (["crop (領域だけ切り出す)", "whole_page (ページ全体+領域を指示)"], {"default": "crop (領域だけ切り出す)"}),
                 "picture_number": ("INT", {"default": 2, "min": 1, "max": 16}),
                 "character_name": ("STRING", {"default": "キャラクター"}),
-                "note": ("STRING", {"multiline": True, "default": ""}),
+                "note": ("STRING", {"multiline": False, "default": ""}),
                 "crop_json": ("STRING", {"multiline": False, "default": ""}),
             }
         }
@@ -119,7 +133,7 @@ class H3CharacterRegionPicker:
 
 
 class H3LetteringOverlay:
-    """エディタで置いたセリフ位置に縦書きで写植(吹き出し・擬音・ナレーション)"""
+    """エディタで置いたセリフ位置に縦書きで写植(形状・しっぽ・縦中横・個別倍率対応)"""
     CATEGORY = "H3 Comic"
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE",)
@@ -154,7 +168,7 @@ NODE_CLASS_MAPPINGS = {
     "H3LetteringOverlay": H3LetteringOverlay,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3ComicPageEditor": "H3 Comic: Page Editor (コマ割り/セリフ位置)",
-    "H3CharacterRegionPicker": "H3 Comic: Character Region Picker (人物領域)",
-    "H3LetteringOverlay": "H3 Comic: Lettering Overlay (写植)",
+    "H3ComicPageEditor": "H3 Comic: Page Editor v2 (コマ割り/セリフ/マスク)",
+    "H3CharacterRegionPicker": "H3 Comic: Character Region Picker v2 (人物領域)",
+    "H3LetteringOverlay": "H3 Comic: Lettering Overlay v2 (写植)",
 }

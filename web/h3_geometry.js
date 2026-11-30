@@ -1,4 +1,4 @@
-// h3_geometry.js — コマ割りの幾何・状態操作(ComfyUI非依存。Nodeで単体テスト可能)
+// h3_geometry.js — コマ割りの幾何・状態操作・脚本パース・プロンプト生成 (ComfyUI非依存)
 // 座標はすべてページ左上を(0,0)、右下を(1,1)とする正規化座標。
 
 export const PAGE_SIZES = {
@@ -11,10 +11,18 @@ export const PAGE_SIZES = {
   "見開き A4x2 (420x297)": [420, 297],
 };
 export const AREAS = { "4K": 4096 * 4096, "2K": 2048 * 2048, "1K": 1024 * 1024 };
+export const TEXT_MODES = ["モデルに文字を描かせる", "吹き出しは空欄", "文字なし"];
+export const KIND_LABEL = {
+  speech: "吹き出し",
+  thought: "心の声の吹き出し",
+  shout: "叫びのギザギザ吹き出し",
+  sfx: "擬音",
+  narration: "ナレーション枠",
+};
 
 export function pageRatio(name) {
   const s = PAGE_SIZES[name] || PAGE_SIZES["B5 (182x257)"];
-  return s[1] / s[0]; // 高さ/幅
+  return s[1] / s[0];
 }
 export function sizeFor(name, area) {
   const s = PAGE_SIZES[name] || PAGE_SIZES["B5 (182x257)"];
@@ -61,7 +69,6 @@ export function distToSeg(p, a, b) {
   return Math.hypot(p[0] - (a[0] + dx * t), p[1] - (a[1] + dy * t));
 }
 
-// 同一直線上の頂点を除いた多角形(ガターの内側オフセット用)
 export function simplify(pts) {
   const n = pts.length, out = [];
   for (let i = 0; i < n; i++) {
@@ -74,16 +81,17 @@ export function simplify(pts) {
   }
   return out.length >= 3 ? out : pts;
 }
-// 凸多角形を距離dだけ内側へ(Python側 core.inset と同一アルゴリズム)
-export function inset(ptsIn, d) {
+
+// 縦横個別ガター対応のオフセット (Python側 core.inset_xy と同一アルゴリズム)
+export function insetXY(ptsIn, dxIn, dyIn = dxIn) {
   const pts = simplify(ptsIn), n = pts.length;
   const sgn = polyArea(pts) > 0 ? 1 : -1;
   const lines = [];
   for (let i = 0; i < n; i++) {
     const a = pts[i], b = pts[(i + 1) % n];
-    const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy) || 1;
-    const nx = (-dy / L) * sgn, ny = (dx / L) * sgn;
-    lines.push([[a[0] + nx * d, a[1] + ny * d], [dx, dy]]);
+    const vx = b[0] - a[0], vy = b[1] - a[1], L = Math.hypot(vx, vy) || 1;
+    const nx = (-vy / L) * sgn, ny = (vx / L) * sgn;
+    lines.push([[a[0] + nx * dxIn, a[1] + ny * dyIn], [vx, vy]]);
   }
   const out = [];
   for (let i = 0; i < n; i++) {
@@ -95,8 +103,20 @@ export function inset(ptsIn, d) {
   }
   return out;
 }
+export function inset(ptsIn, d) {
+  return insetXY(ptsIn, d, d);
+}
 
-// ---- 読み順(右→左、上→下)。Python側 core.rows_of と同一 ----
+// 断ち切り(bleed)適用: 外周(margin付近)の座標をページ端(0または1)まで拡張
+export function applyBleed(pts, bleed, margin = 0.05) {
+  if (!bleed) return pts;
+  return pts.map(([x, y]) => [
+    x <= margin ? 0 : x >= 1 - margin ? 1 : x,
+    y <= margin ? 0 : y >= 1 - margin ? 1 : y,
+  ]);
+}
+
+// ---- 読み順(右→左、上→下) ----
 export function rowsOf(panels) {
   const items = panels.map((p, i) => {
     const [x0, y0, x1, y1] = bbox(p.pts);
@@ -123,7 +143,7 @@ export function autoOrder(panels) {
   for (const r of rowsOf(panels)) for (const m of r.m) panels[m.i].order = k++;
 }
 
-// ---- 頂点・辺・コマの当たり判定 ----
+// ---- 当たり判定・頂点グループ ----
 export function hitPanel(panels, n) {
   for (let i = panels.length - 1; i >= 0; i--) if (pointInPoly(n, panels[i].pts)) return i;
   return -1;
@@ -138,12 +158,10 @@ export function groupOnSegment(data, a, b, eps = 1e-5) {
   data.panels.forEach((p, pi) => p.pts.forEach((q, vi) => { if (distToSeg(q, a, b) < eps) g.push([pi, vi]); }));
   return g;
 }
-
-// 水平/垂直な辺は、同一直線上でつながる辺をまとめて掴む(段の境界線を丸ごと動かす)。斜めの辺は辺そのもの。
 export function collinearChain(data, a, b) {
   const horiz = Math.abs(a[1] - b[1]) < 1e-3, vert = Math.abs(a[0] - b[0]) < 1e-3;
   if (!horiz && !vert) return groupOnSegment(data, a, b);
-  const ax = horiz ? 1 : 0, bx = horiz ? 0 : 1; // ax: 固定軸, bx: 走る軸
+  const ax = horiz ? 1 : 0, bx = horiz ? 0 : 1;
   const c = (a[ax] + b[ax]) / 2, iv = [];
   for (const p of data.panels) {
     const n = p.pts.length;
@@ -166,13 +184,22 @@ export function collinearChain(data, a, b) {
   return g;
 }
 
-// ---- 分割 ----
-// 凸多角形を軸平行線で2つに切る。axis=0: x=v(縦線)、axis=1: y=v(横線)。A=座標が小さい側(左/上)
+// ---- 分割 (軸平行 + 斜め自由線) ----
 export function cutPoly(pts, axis, v) {
+  const p1 = axis === 0 ? [v, 0] : [0, v];
+  const p2 = axis === 0 ? [v, 1] : [1, v];
+  return cutPolyLine(pts, p1, p2);
+}
+
+export function cutPolyLine(pts, p1, p2) {
+  const dx = p2[0] - p1[0], dy = p2[1] - p1[1];
+  const L = Math.hypot(dx, dy);
+  if (L < 1e-5) return null;
+  const side = (q) => ((q[0] - p1[0]) * dy - (q[1] - p1[1]) * dx) / L;
   const n = pts.length, A = [], B = [];
   for (let i = 0; i < n; i++) {
     const a = pts[i], b = pts[(i + 1) % n];
-    const sa = a[axis] - v, sb = b[axis] - v;
+    const sa = side(a), sb = side(b);
     if (Math.abs(sa) < EPS) { A.push(a); B.push(a); }
     else (sa < 0 ? A : B).push(a);
     if (sa * sb < 0 && Math.abs(sa) > EPS && Math.abs(sb) > EPS) {
@@ -181,11 +208,11 @@ export function cutPoly(pts, axis, v) {
       A.push(c); B.push([c[0], c[1]]);
     }
   }
-  if (A.length < 3 || B.length < 3 || polyArea(A) === 0 || polyArea(B) === 0) return null;
+  if (A.length < 3 || B.length < 3) return null;
   if (Math.abs(polyArea(A)) < 1e-4 || Math.abs(polyArea(B)) < 1e-4) return null;
   return [A, B];
 }
-// 他コマの辺上に新頂点(T字接合)を挿入し、辺共有を保つ
+
 export function insertVertexOnEdges(panels, c, except) {
   panels.forEach((p, i) => {
     if (except.has(i)) return;
@@ -199,24 +226,254 @@ export function insertVertexOnEdges(panels, c, except) {
     }
   });
 }
+
 export function splitPanel(data, idx, axis, v) {
   const p = data.panels[idx];
   const res = cutPoly(p.pts, axis, v);
   if (!res) return false;
-  const [A, B] = res;
+  return _applySplit(data, idx, res);
+}
+
+export function splitPanelByLine(data, idx, p1, p2) {
+  const p = data.panels[idx];
+  const res = cutPolyLine(p.pts, p1, p2);
+  if (!res) return false;
+  return _applySplit(data, idx, res);
+}
+
+function _applySplit(data, idx, [A, B]) {
+  const p = data.panels[idx];
   const cuts = A.filter((a) => B.some((b) => dist(a, b) < EPS));
-  data.panels.splice(idx, 1, { pts: A, scene: p.scene || "" }, { pts: B, scene: "" });
+  const baseFlags = { bleed: !!p.bleed, borderless: !!p.borderless };
+  data.panels.splice(idx, 1,
+    { pts: A, scene: p.scene || "", ...baseFlags },
+    { pts: B, scene: "", ...baseFlags }
+  );
   for (const c of cuts) insertVertexOnEdges(data.panels, c, new Set([idx, idx + 1]));
   data.manualOrder = false;
   autoOrder(data.panels);
   return true;
 }
+
+// ---- コマの結合 (2コマの凸包マージ) ----
+function convexHull(points) {
+  const pts = points.map((p) => [p[0], p[1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const uniq = [];
+  for (const p of pts) {
+    if (!uniq.length || dist(uniq[uniq.length - 1], p) > 1e-5) uniq.push(p);
+  }
+  if (uniq.length < 3) return uniq;
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const p of uniq) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = uniq.length - 1; i >= 0; i--) {
+    const p = uniq[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  upper.pop(); lower.pop();
+  return simplify(lower.concat(upper));
+}
+
+export function mergePanels(data, i1, i2) {
+  if (i1 === i2 || i1 < 0 || i2 < 0 || i1 >= data.panels.length || i2 >= data.panels.length) return false;
+  const p1 = data.panels[i1], p2 = data.panels[i2];
+  const mergedPts = convexHull([...p1.pts, ...p2.pts]);
+  if (mergedPts.length < 3) return false;
+  const mergedScene = [p1.scene, p2.scene].filter((s) => s && s.trim()).join(" ");
+  const keep = Math.min(i1, i2), drop = Math.max(i1, i2);
+  data.panels[keep] = {
+    pts: mergedPts,
+    scene: mergedScene,
+    bleed: !!(p1.bleed || p2.bleed),
+    borderless: !!(p1.borderless && p2.borderless),
+  };
+  data.panels.splice(drop, 1);
+  data.manualOrder = false;
+  autoOrder(data.panels);
+  return true;
+}
+
 export function removePanel(data, idx) {
   if (data.panels.length <= 1) return false;
   data.panels.splice(idx, 1);
   data.manualOrder = false;
   autoOrder(data.panels);
   return true;
+}
+
+// ---- 脚本テキストのパース & 自動流し込み ----
+export function parseScript(text) {
+  const blocks = [];
+  let cur = null;
+  for (const raw of (text || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const mh = line.match(/^(?:#|コマ)(\d+)[:：\s]*(.*)$/);
+    if (mh) {
+      cur = { order: parseInt(mh[1], 10), scene: (mh[2] || "").trim(), bubbles: [] };
+      blocks.push(cur);
+      continue;
+    }
+    if (!cur) {
+      cur = { order: blocks.length + 1, scene: "", bubbles: [] };
+      blocks.push(cur);
+    }
+    const mTag = line.match(/^\[(ナレーション|擬音|心の声|叫び|セリフ)\]\s*(.+)$/);
+    if (mTag) {
+      const map = { "ナレーション": "narration", "擬音": "sfx", "心の声": "thought", "叫び": "shout", "セリフ": "speech" };
+      cur.bubbles.push({ kind: map[mTag[1]] || "speech", speaker: "", text: mTag[2].replace(/^[「『]|[」』]$/g, "") });
+      continue;
+    }
+    const mSpeech = line.match(/^([^「『:\[\]]+?)[:：]?[「『](.+)[」』]$/);
+    if (mSpeech) {
+      const txt = mSpeech[2].trim();
+      const kind = txt.endsWith("！") || txt.endsWith("!") ? "shout" : "speech";
+      cur.bubbles.push({ kind, speaker: mSpeech[1].trim(), text: txt });
+      continue;
+    }
+    cur.scene = cur.scene ? cur.scene + " " + line : line;
+  }
+  return blocks;
+}
+
+export function applyScriptToData(data, scriptText) {
+  const blocks = parseScript(scriptText);
+  if (!blocks.length) return 0;
+  const byOrder = new Map();
+  data.panels.forEach((p, idx) => byOrder.set(p.order, idx));
+  let applied = 0;
+  const newBubbles = [];
+  const touchedPanels = new Set();
+
+  for (const blk of blocks) {
+    const idx = byOrder.has(blk.order) ? byOrder.get(blk.order) : blk.order - 1;
+    if (idx < 0 || idx >= data.panels.length) continue;
+    const p = data.panels[idx];
+    if (blk.scene) p.scene = blk.scene;
+    touchedPanels.add(idx);
+    const bb = bbox(p.pts), w = bb[2] - bb[0], h = bb[3] - bb[1];
+    blk.bubbles.forEach((b, bi) => {
+      const bx = clamp01(bb[2] - w * (0.24 + 0.22 * (bi % 3)));
+      const by = clamp01(bb[1] + h * (0.24 + 0.22 * Math.floor(bi / 3)));
+      newBubbles.push({
+        kind: b.kind || "speech",
+        speaker: b.speaker || "",
+        text: b.text || "",
+        x: bx,
+        y: by,
+        scale: 1.0,
+        tail: b.kind === "speech" || b.kind === "shout" ? [clamp01(bx - w * 0.12), clamp01(by + h * 0.16)] : null,
+      });
+    });
+    applied++;
+  }
+  // 変更対象コマの古いバブルを置換
+  data.bubbles = (data.bubbles || []).filter((b) => !touchedPanels.has(hitPanel(data.panels, [b.x, b.y]))).concat(newBubbles);
+  return applied;
+}
+
+// ---- リアルタイムプロンプトプレビュー (core.py build_prompt と同等) ----
+const POS9 = {
+  "0,0": "左上", "1,0": "上部中央", "2,0": "右上",
+  "0,1": "左寄り中段", "1,1": "中央", "2,1": "右寄り中段",
+  "0,2": "左下", "1,2": "下部中央", "2,2": "右下",
+};
+function relPos(b, bb) {
+  const rx = (b.x - bb[0]) / Math.max(1e-6, bb[2] - bb[0]);
+  const ry = (b.y - bb[1]) / Math.max(1e-6, bb[3] - bb[1]);
+  return POS9[`${rx < 0.34 ? 0 : rx > 0.66 ? 2 : 1},${ry < 0.34 ? 0 : ry > 0.66 ? 2 : 1}`];
+}
+export function ownerPanel(panels, x, y) {
+  const idx = hitPanel(panels, [x, y]);
+  if (idx >= 0) return idx;
+  let best = 0, bd = 1e9;
+  panels.forEach((p, i) => {
+    const bb = bbox(p.pts);
+    const d = Math.hypot((bb[0] + bb[2]) / 2 - x, (bb[1] + bb[3]) / 2 - y);
+    if (d < bd) { best = i; bd = d; }
+  });
+  return best;
+}
+export function buildPromptPreview(data, textMode = TEXT_MODES[0], refRoles = []) {
+  const meta = data.meta || {};
+  const lang = meta.promptLang || "ja";
+  const style = meta.style ?? "白黒、ペン画の線、スクリーントーン使用";
+  const characters = meta.characters || "";
+  const refNotes = meta.ref_notes || "";
+  const customHeader = meta.customHeader || "";
+
+  const panels = data.panels, bubbles = data.bubbles || [];
+  const rows = rowsOf(panels);
+  const totalH = rows.reduce((s, r) => s + (r.y1 - r.y0), 0) || 1;
+  const layoutLines = [lang === "en" ? `Total ${panels.length} panels in ${rows.length} rows.` : `全${panels.length}コマ。${rows.length}段(rows)構成。`];
+  const where = {};
+  rows.forEach((r, ri) => {
+    const ws = r.m.map((m) => m.x1 - m.x0);
+    const sw = ws.reduce((a, b) => a + b, 0) || 1;
+    const names = r.m.map((m) => (lang === "en" ? `Panel ${panels[m.i].order}` : `コマ${panels[m.i].order}`)).join(lang === "en" ? ", " : "、");
+    const wp = ws.map((w) => `${Math.round((w / sw) * 100)}%`).join("・");
+    const hp = Math.round(((r.y1 - r.y0) / totalH) * 100);
+    layoutLines.push(lang === "en"
+      ? `Row ${ri + 1}: ${r.m.length} cols, height ~${hp}%, right-to-left: ${names} (width ${wp}).`
+      : `${ri + 1}段目:${r.m.length}列(columns)、高さ約${hp}%、右から${names}(幅 ${wp})。`);
+    r.m.forEach((m, ci) => { where[m.i] = lang === "en" ? `Row ${ri + 1}, #${ci + 1} from right` : `${ri + 1}段目・右から${ci + 1}番目`; });
+  });
+
+  const order = panels.map((_, i) => i).sort((a, b) => (panels[a].order || 0) - (panels[b].order || 0));
+  const out = [];
+  if (customHeader.trim()) {
+    out.push(customHeader.trim());
+  } else if (lang === "en") {
+    out.push("[Purpose] Japanese black-and-white manga page. <Picture 1> is the panel frame layout. Keep panel positions, sizes, and borders strictly as given. Reading order is right-to-left, top-to-bottom.");
+  } else {
+    out.push("【用途】日本の白黒漫画の原稿1ページ。<Picture 1>はコマ割りの枠線画像で、枠の位置・大きさ・数・枠線は変更せず、枠の内側にだけ絵を描く。枠からはみ出さない。読み順は右から左、上から下。");
+  }
+
+  const refs = refRoles.filter((r) => r && r.trim()).map((r) => r.trim());
+  if (refNotes.trim()) refs.push(refNotes.trim());
+  if (refs.length) out.push((lang === "en" ? "[Reference Roles]\n" : "【参照画像の役割】\n") + refs.join("\n"));
+  if (characters.trim()) out.push((lang === "en" ? "[Characters]\n" : "【キャラクター】\n") + characters.trim());
+  out.push((lang === "en" ? "[Layout]\n" : "【レイアウト】\n") + layoutLines.join("\n"));
+
+  const scenes = order.map((i) => {
+    const p = panels[i];
+    const flags = [];
+    if (p.bleed) flags.push(lang === "en" ? "bleed to page edge" : "断ち切り");
+    if (p.borderless) flags.push(lang === "en" ? "borderless" : "枠線なし");
+    const fStr = flags.length ? `[${flags.join("/")}] ` : "";
+    const s = (p.scene || "").trim() || (lang === "en" ? "(Draw naturally following the story)" : "(状況の指定なし。物語の流れに合わせて描く)");
+    return lang === "en" ? `Panel ${p.order} (${where[i]}): ${fStr}${s}` : `コマ${p.order}(${where[i]}):${fStr}${s}`;
+  });
+  out.push((lang === "en" ? "[Panel Scenes]\n" : "【各コマの絵】\n") + scenes.join("\n"));
+
+  const per = {};
+  for (const b of bubbles) { const ow = ownerPanel(panels, b.x, b.y); (per[ow] ||= []).push(b); }
+  const tlines = [];
+  for (const i of order) {
+    for (const b of (per[i] || [])) {
+      const kind = b.kind || "speech", label = KIND_LABEL[kind] || "吹き出し";
+      const pos = relPos(b, bbox(panels[i].pts));
+      const who = (b.speaker || "").trim(), text = (b.text || "").trim();
+      if (textMode === TEXT_MODES[0]) {
+        if (!text) continue;
+        let attr = kind === "sfx" ? "描き文字" : "縦書き";
+        if (who && (kind === "speech" || kind === "shout" || kind === "thought")) attr += `、${who}のセリフ`;
+        tlines.push(`・コマ${panels[i].order}の${label}(${attr}、コマ内の${pos}):「${text}」`);
+      } else if (textMode === TEXT_MODES[1] && kind !== "sfx") {
+        tlines.push(`・コマ${panels[i].order}の${label}(空欄、コマ内の${pos})`);
+      }
+    }
+  }
+  if (textMode === TEXT_MODES[0]) out.push("【文字】表示する文字は次の引用のみ。それ以外の文字は一切入れない。\n" + (tlines.join("\n") || "(なし)"));
+  else if (textMode === TEXT_MODES[1]) out.push("【文字】吹き出しは描くが中身は空欄にする。文字・擬音・数字は一切入れない。吹き出しの位置:\n" + (tlines.join("\n") || "(吹き出しなし)"));
+  else out.push("【文字】no text, letters or numbers in the image. 吹き出しも描かない。");
+  if (style.trim()) out.push((lang === "en" ? "[Style] " : "【画風】") + style.trim());
+  return out.join("\n\n");
 }
 
 // ---- プリセット ----
@@ -230,14 +487,13 @@ function gridPreset(rows, margin = 0.04) {
     let x = margin;
     for (const c of r.cols) {
       const w = (W * c) / sumW;
-      panels.push({ pts: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], scene: "" });
+      panels.push({ pts: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], scene: "", bleed: false, borderless: false });
       x += w;
     }
     y += h;
   }
   return panels;
 }
-// cols は左から右の幅比。読み順は右→左なので、右端が大きいコマは末尾に大きい値を置く
 export const PRESETS = {
   "3段 2-1-3 (テスト用)": () => gridPreset([{ h: 3, cols: [1, 2] }, { h: 2.4, cols: [1] }, { h: 2.6, cols: [1, 1, 1] }]),
   "4コマ縦": () => gridPreset([{ h: 1, cols: [1] }, { h: 1, cols: [1] }, { h: 1, cols: [1] }, { h: 1, cols: [1] }]),
@@ -246,16 +502,25 @@ export const PRESETS = {
   "斜め3段": () => {
     const m = 0.04, r = 1 - m;
     return [
-      { pts: [[m, m], [r, m], [r, 0.36], [m, 0.30]], scene: "" },
-      { pts: [[m, 0.30], [r, 0.36], [r, 0.66], [m, 0.72]], scene: "" },
-      { pts: [[m, 0.72], [r, 0.66], [r, r], [m, r]], scene: "" },
+      { pts: [[m, m], [r, m], [r, 0.36], [m, 0.30]], scene: "", bleed: false, borderless: false },
+      { pts: [[m, 0.30], [r, 0.36], [r, 0.66], [m, 0.72]], scene: "", bleed: false, borderless: false },
+      { pts: [[m, 0.72], [r, 0.66], [r, r], [m, r]], scene: "", bleed: false, borderless: false },
     ];
   },
   "1コマ": () => gridPreset([{ h: 1, cols: [1] }]),
 };
+export function defaultMeta() {
+  return {
+    style: "白黒、ペン画の線、スクリーントーン使用",
+    characters: "",
+    ref_notes: "",
+    promptLang: "ja",
+    customHeader: "",
+  };
+}
 export function makePreset(name) {
   const f = PRESETS[name] || PRESETS["3段 2-1-3 (テスト用)"];
-  const d = { v: 1, panels: f(), bubbles: [], manualOrder: false };
+  const d = { v: 2, panels: f(), bubbles: [], manualOrder: false, meta: defaultMeta() };
   autoOrder(d.panels);
   return d;
 }
@@ -265,6 +530,8 @@ export function parseData(str) {
     if (d && Array.isArray(d.panels) && d.panels.length &&
         d.panels.every((p) => Array.isArray(p.pts) && p.pts.length >= 3)) {
       d.bubbles = Array.isArray(d.bubbles) ? d.bubbles : [];
+      d.meta = Object.assign(defaultMeta(), d.meta || {});
+      d.panels.forEach((p) => { p.bleed = !!p.bleed; p.borderless = !!p.borderless; });
       if (!d.panels.every((p) => Number.isInteger(p.order))) autoOrder(d.panels);
       return d;
     }
