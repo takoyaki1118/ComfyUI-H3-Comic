@@ -91,7 +91,7 @@ class H3CharacterRegionPicker:
                 "image": (sorted(files), {"image_upload": True}),
                 "mode": (["crop (領域だけ切り出す)", "whole_page (ページ全体+領域を指示)"], {"default": "crop (領域だけ切り出す)"}),
                 "picture_number": ("INT", {"default": 2, "min": 1, "max": 16}),
-                "character_name": ("STRING", {"default": "女性キャラ"}),
+                "character_name": ("STRING", {"default": "キャラクター"}),
                 "note": ("STRING", {"multiline": False, "default": ""}),
                 "crop_json": ("STRING", {"multiline": False, "default": ""}),
             }
@@ -162,11 +162,11 @@ class H3LetteringOverlay:
         return (torch.cat(outs, dim=0),)
 
 
+
 class H3ComicImageBundle:
     """H3向け画像スロット整理ノード。
-    layout + キャラ参照を常に Picture1/2/3 の固定順に並べ、プロンプトとセットで出力する。
-    参照が無いスロットは薄いプレースホルダ画像を入れる（H3は無視可能）。
-    配線を一度繋げば差し替え時に繋ぎ直す必要がない。
+    layout + キャラ参照を Picture1/2/3 の固定順で出力する。
+    参照未接続スロットは 8x8 極小ダミーにし、プロンプトも未使用 Picture に触れないよう調整する。
     """
     CATEGORY = "H3 Comic"
     FUNCTION = "run"
@@ -190,65 +190,70 @@ class H3ComicImageBundle:
         }
 
     @staticmethod
-    def _placeholder(ref_w, ref_h, label=""):
-        """参照サイズに合わせた薄いプレースホルダ。"""
-        img = Image.new("RGB", (max(64, ref_w), max(64, ref_h)), (245, 245, 248))
-        if label:
-            try:
-                from PIL import ImageDraw
-                dr = ImageDraw.Draw(img)
-                dr.text((12, 12), label, fill=(180, 180, 190))
-            except Exception:
-                pass
-        return img
+    def _tiny_dummy():
+        return Image.new("RGB", (8, 8), (128, 128, 128))
 
     @staticmethod
     def _first_pil(t):
         if t is None:
             return None
-        # batch の先頭だけ使う
         a = (t[0].clamp(0, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
         return Image.fromarray(a[..., :3])
+
+    @staticmethod
+    def _strip_picture_mentions(prompt, numbers):
+        import re
+        p = prompt
+        for n in numbers:
+            lines = p.split("\n")
+            p = "\n".join([line for line in lines if not re.search(rf"<Picture\s*{n}>", line, re.I)])
+        p = re.sub(r"【参照画像の役割】\s*\n\s*\n", "", p)
+        p = re.sub(r"\[Reference Roles\]\s*\n\s*\n", "", p)
+        return p
 
     def run(self, layout_image, prompt, ref_female=None, ref_male=None,
             female_name="女性キャラ", male_name="男性キャラ", append_role_text=True):
         layout = self._first_pil(layout_image)
-        W, H = layout.size
-
-        female = self._first_pil(ref_female) if ref_female is not None else None
-        male = self._first_pil(ref_male) if ref_male is not None else None
-
-        if female is None:
-            female = self._placeholder(W, H, "(no female ref)")
-        if male is None:
-            male = self._placeholder(W, H, "(no male ref)")
-
-        # プロンプトに役割文を自動追記（既に Picture 2/3 が書かれていなければ）
+        has_female = ref_female is not None
+        has_male = ref_male is not None
+        female = self._first_pil(ref_female) if has_female else self._tiny_dummy()
+        male = self._first_pil(ref_male) if has_male else self._tiny_dummy()
         p = prompt or ""
-        if append_role_text and ("【参照画像の役割】" not in p and "[Reference Roles]" not in p):
+
+        unused = []
+        if not has_female:
+            unused.append(2)
+        if not has_male:
+            unused.append(3)
+        if unused:
+            p = self._strip_picture_mentions(p, unused)
+            if not has_female:
+                p = p.replace(
+                    "登場する女性キャラクターはすべて女性参照画像（通常 <Picture 2>）の外見（顔立ち・髪型・服装・体型）に統一する。",
+                    "（女性参照未接続のため外見固定指示はスキップ）",
+                )
+            if not has_male:
+                p = p.replace("男性が登場する場合は男性参照（通常 <Picture 3>）に合わせる。", "")
+
+        if append_role_text:
             extras = []
-            if ref_female is not None and "<Picture 2>" not in p:
+            if has_female and "<Picture 2>" not in p:
                 extras.append(
                     f"<Picture 2>は{female_name or '女性キャラ'}の参照画像。"
                     "顔立ち・髪型・服装・体型を全コマの女性に維持する。参照のポーズ・背景・線の太さはコピーしない。"
                 )
-            if ref_male is not None and "<Picture 3>" not in p:
+            if has_male and "<Picture 3>" not in p:
                 extras.append(
                     f"<Picture 3>は{male_name or '男性キャラ'}の参照画像。"
                     "顔立ち・髪型・服装・体型を全コマの男性に維持する。参照のポーズ・背景・線の太さはコピーしない。"
                 )
-            if extras:
+            if extras and "【参照画像の役割】" not in p and "[Reference Roles]" not in p:
                 block = "【参照画像の役割】\n" + "\n".join(extras)
-                # 【用途】ブロックの直後に挿入
                 marker = "【用途】"
                 idx = p.find(marker)
                 if idx >= 0:
-                    # 次の空行区切りまでスキップ
                     end = p.find("\n\n", idx)
-                    if end < 0:
-                        end = len(p)
-                    else:
-                        end += 2
+                    end = len(p) if end < 0 else end + 2
                     p = p[:end] + block + "\n\n" + p[end:]
                 else:
                     p = block + "\n\n" + p

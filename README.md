@@ -32,37 +32,7 @@ v2.0 では実機 ComfyUI での DOMWidget レイアウト崩れを解消し、�
 bash tests/run_all.sh
 ```
 
-### v0.2.1 追加: エロ漫画向けプレイ指定
-
-* **ページ全体のプレイ内容** (`meta.play_overall`): 「フェラのしはじめから口内射精・顔面ぶっかけまで」のように連続アクションの流れを一括指定。
-* **コマごとのプレイ指示** (`panels[].play`): 「ズボンを下ろす」「ペニスを舐める」「口内射精」など短い指示でOK。
-* **描写強度** (`play_intensity`: soft / normal / hard): プロンプトに描写の露骨さを反映。
-* プロンプト生成時に「接触点・体の向き・液体」を自動で強調し、H3-Imageの連続描写能力を活かす。
-
-使い方:
-1. 「キャラ・画風」タブで全体のプレイ内容を記入
-2. 各コマのインスペクタまたは「一覧/脚本」タブで簡単なプレイ指示を入れる
-3. キャラリファレンスを接続して生成
-
-### v0.2.2 追加
-
-#### キャラリファレンス固定スイッチ（Page Editor）
-「キャラ・画風」タブのチェックボックス。ONのとき、登場する女性は女性参照（通常 Picture 2）、男性は男性参照（Picture 3）に外見を統一する指示がプロンプトに入ります。
-
-#### H3 Comic: Image Bundle（画像整理ノード）
-H3 の画像スロット向けに、常に次の3枚＋プロンプトを出力します。
-
-| 出力 | 内容 |
-|------|------|
-| picture_1_layout | コマ割り枠線（Page Editor の layout_image） |
-| picture_2_female | 女性キャラ参照（未接続時はプレースホルダ） |
-| picture_3_male | 男性キャラ参照（未接続時はプレースホルダ） |
-| prompt | 元プロンプト＋必要なら役割文を自動追記 |
-
-**推奨配線（一度繋げば差し替え不要）**
-1. Page Editor → `layout_image` / `prompt` → Image Bundle
-2. Character Region Picker（女性）→ `reference_image` → Image Bundle の `ref_female`
-3. Character Region Picker（男性）→ Image Bundle の `ref_male`（任意）
-4. Image Bundle の picture_1/2/3 と prompt → H3-Image の対応スロット
-
-参照を外してもスロット数は変わらないため、H3側の配線を付け直す必要がありません。
+### v0.2.3
+- Image Bundle: 未接続参照は 8x8 極小ダミー。プロンプトから未使用 Picture 言及を自動除去
+- Page Editor: 拡大編集モーダルでキャンバスが広がるよう修正
+- Character Picker: ネイティブ画像プレビューを縮小、カスタムキャンバスを大きく

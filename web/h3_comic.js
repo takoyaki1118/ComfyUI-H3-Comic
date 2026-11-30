@@ -315,10 +315,17 @@ function setupPageEditor(node) {
       if (origParent) origParent.append(root);
       modalWrap.remove();
       modalWrap = null;
+      root.style.width = "100%";
+      root.style.height = "100%";
       workspace.style.flexDirection = "column";
+      workspace.style.alignItems = "stretch";
+      workspace.style.flex = "1";
+      canvasBox.style.flex = "";
       insp.style.width = "auto";
+      insp.style.maxHeight = "";
+      insp.style.overflowY = "";
       paintBar();
-      redraw();
+      requestAnimationFrame(() => { layoutCanvas(); redraw(); });
       return;
     }
     origParent = root.parentElement;
@@ -336,16 +343,26 @@ function setupPageEditor(node) {
         boxShadow: "0 24px 64px rgba(0,0,0,0.7)", overflow: "hidden", display: "flex", flexDirection: "column",
       },
     });
+    root.style.width = "100%";
+    root.style.height = "100%";
+    root.style.maxHeight = "100%";
     dialog.append(root);
     modalWrap.append(dialog);
     document.body.append(modalWrap);
     workspace.style.flexDirection = "row";
-    workspace.style.alignItems = "flex-start";
+    workspace.style.alignItems = "stretch";
+    workspace.style.flex = "1";
+    workspace.style.minHeight = "0";
     canvasBox.style.flex = "1";
+    canvasBox.style.minWidth = "0";
+    canvasBox.style.alignItems = "center";
+    canvasBox.style.justifyContent = "center";
     insp.style.width = "360px";
     insp.style.flexShrink = "0";
+    insp.style.maxHeight = "100%";
+    insp.style.overflowY = "auto";
     paintBar();
-    redraw();
+    requestAnimationFrame(() => { layoutCanvas(); redraw(); });
   }
 
   // ---- 状態保存 & Undo / Redo
@@ -412,7 +429,9 @@ function setupPageEditor(node) {
     const r = ratio(), H = Math.round(CW * r);
     if (canvas.height !== H) canvas.height = H;
     const availW = Math.max(200, (canvasBox.clientWidth || root.clientWidth || 500) - 12);
-    const maxH = modalWrap ? Math.max(360, root.clientHeight - 120) : 520;
+    const maxH = modalWrap
+      ? Math.max(420, (root.clientHeight || 700) - 100)
+      : Math.max(280, Math.min(560, (root.clientHeight || 500) - 160));
     const w = Math.min(availW, maxH / r);
     canvas.style.width = Math.round(w) + "px";
     canvas.style.height = Math.round(w * r) + "px";
@@ -913,6 +932,31 @@ function setupPageEditor(node) {
 function setupPicker(node) {
   const imgW = getW(node, "image"), cropW = getW(node, "crop_json"), modeW = getW(node, "mode");
   hideWidget(cropW);
+  if (imgW) {
+    const hidePreview = () => {
+      try {
+        const el = imgW.element || imgW.inputEl || null;
+        if (el) {
+          el.querySelectorAll?.("img").forEach((im) => {
+            im.style.maxHeight = "48px";
+            im.style.maxWidth = "80px";
+            im.style.objectFit = "contain";
+          });
+          el.style.maxHeight = "64px";
+          el.style.overflow = "hidden";
+        }
+        const origCompute = imgW.computeSize?.bind(imgW);
+        imgW.computeSize = (width) => {
+          const s = origCompute ? origCompute(width) : [width || 200, 60];
+          return [s[0], Math.min(s[1] || 60, 56)];
+        };
+      } catch (e) {}
+    };
+    hidePreview();
+    setTimeout(hidePreview, 50);
+    setTimeout(hidePreview, 300);
+    onWidgetChange(imgW, () => setTimeout(hidePreview, 30));
+  }
   let img = null, rect = null, drag = null;
   let zoom = 1, pan = [0, 0];
 
@@ -1060,11 +1104,15 @@ function setupPicker(node) {
   canvas.onpointerup = () => { if (!drag) return; const wasPan = drag.type === "pan"; drag = null; if (!wasPan && rect && (rect.w < 0.01 || rect.h < 0.01)) rect = null; if (!wasPan) save(); draw(); };
 
   const domW = node.addDOMWidget("h3_region_picker", "h3picker", root, {
-    serialize: false, hideOnZoom: false, getMinHeight: () => 420,
+    serialize: false, hideOnZoom: false, getMinHeight: () => 520,
   });
-  domW.computeSize = (w) => [w || 420, 420];
+  domW.computeSize = (w) => [w || 480, Math.max(520, (w || 480) * 1.15)];
   const i0 = node.widgets.indexOf(domW);
   if (i0 > 0) { node.widgets.splice(i0, 1); node.widgets.unshift(domW); }
+  if (imgW) {
+    const ii = node.widgets.indexOf(imgW);
+    if (ii >= 0) { node.widgets.splice(ii, 1); node.widgets.push(imgW); }
+  }
   onWidgetChange(imgW, () => { rect = null; save(); loadImg(); });
   onWidgetChange(modeW, draw);
   const prevCfg = node.onConfigure;
@@ -1073,7 +1121,7 @@ function setupPicker(node) {
   requestAnimationFrame(() => {
     if (!node._h3Sized) {
       node._h3Sized = true;
-      node.setSize?.([Math.max(node.size?.[0] || 0, 440), Math.max(node.size?.[1] || 0, 640)]);
+      node.setSize?.([Math.max(node.size?.[0] || 0, 520), Math.max(node.size?.[1] || 0, 720)]);
     }
   });
   draw(); setTimeout(() => { loadRect(); loadImg(); }, 0);
