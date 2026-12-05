@@ -71,10 +71,10 @@ def _frame_to_rgb(frame, stream):
         return frame.to_ndarray(format="rgb24")
 
 
-def read_frame(path, index):
+def read_frame(path, index, info=None):
     """index 番目(0始まり、負なら末尾から)のフレームを (rgb uint8, 実際の番号, 秒, total) で返す。"""
     import av
-    info = video_info(path)
+    info = info or video_info(path)
     total = info["total_frames"]
     if index < 0:
         index = max(0, total + index)
@@ -87,7 +87,7 @@ def read_frame(path, index):
         start_t = float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0
         target = start_t + index / fps
         c.seek(max(0, int(target / tb)), stream=vs, backward=True)
-        chosen, last, chosen_t = None, None, 0.0
+        chosen, last, chosen_t, last_t = None, None, 0.0, 0.0
         for frame in c.decode(vs):
             t = frame.time if frame.time is not None else (float(frame.pts * vs.time_base) if frame.pts is not None else 0.0)
             last, last_t = frame, t
@@ -103,6 +103,53 @@ def read_frame(path, index):
     return rgb, actual, chosen_t, total
 
 
+def read_frame_range(path, start_frame, end_frame, step=1, info=None):
+    """start_frame..end_frame を step 刻みでまとめてデコードし、(batch uint8, 開始フレーム番号, 開始秒, total) を返す。"""
+    import av
+    info = info or video_info(path)
+    total = info["total_frames"]
+
+    def _norm(idx):
+        i = max(0, total + idx) if idx < 0 else idx
+        return min(max(int(i), 0), total - 1)
+
+    start = _norm(start_frame)
+    end = max(start, _norm(end_frame))
+    step = max(1, int(step))
+    wants = list(range(start, end + 1, step))
+
+    with av.open(path) as c:
+        vs = c.streams.video[0]
+        vs.thread_type = "AUTO"
+        fps = _fps(vs)
+        tb = float(vs.time_base)
+        start_t = float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0
+        c.seek(max(0, int((start_t + start / fps) / tb)), stream=vs, backward=True)
+        frames = []
+        first_t = None
+        last, last_t = None, 0.0
+        k = 0
+        for frame in c.decode(vs):
+            t = frame.time if frame.time is not None else (float(frame.pts * vs.time_base) if frame.pts is not None else 0.0)
+            last, last_t = frame, t
+            if t >= start_t + wants[k] / fps - 0.5 / fps:
+                if first_t is None:
+                    first_t = t
+                frames.append(_frame_to_rgb(frame, vs))
+                k += 1
+                while k < len(wants) and t >= start_t + wants[k] / fps + 0.5 / fps:
+                    k += 1
+                if k >= len(wants):
+                    break
+        if not frames:
+            if last is None:
+                raise RuntimeError("フレームをデコードできませんでした。")
+            frames.append(_frame_to_rgb(last, vs))
+            first_t = last_t
+        actual_start = max(0, int(round((first_t - start_t) * fps)))
+    return np.stack(frames, axis=0), actual_start, first_t, total
+
+
 # ---------------------------------------------------------------- ノード
 def _list_videos():
     d = folder_paths.get_input_directory()
@@ -115,7 +162,7 @@ def _list_videos():
 
 
 class H3LoadVideoFrame:
-    """動画をスクラブして1フレームを取り出す(プレビューと目盛りつき)"""
+    """動画をスクラブして1フレーム、またはトリミング範囲をバッチで取り出す"""
     CATEGORY = CATEGORY
     FUNCTION = "run"
     RETURN_TYPES = ("IMAGE", "INT", "FLOAT", "INT", "FLOAT", "STRING")
@@ -123,11 +170,25 @@ class H3LoadVideoFrame:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "video": (_list_videos(), {"video_upload": True}),
-            "frame_index": ("INT", {"default": 0, "min": -10000000, "max": 10000000, "step": 1,
-                                    "tooltip": "0始まりのフレーム番号。負の値は末尾から(-1=最終フレーム)"}),
-        }}
+        return {
+            "required": {
+                "video": (_list_videos(), {"video_upload": True}),
+                "frame_index": ("INT", {"default": 0, "min": -10000000, "max": 10000000, "step": 1,
+                                        "tooltip": "0始まりのフレーム番号。負の値は末尾から(-1=最終フレーム)"}),
+            },
+            "optional": {
+                "output_mode": (["single_frame", "trim_range"], {
+                    "default": "single_frame",
+                    "tooltip": "single_frame=現在フレーム1枚 / trim_range=開始〜終了フレームをバッチ出力",
+                }),
+                "start_frame": ("INT", {"default": 0, "min": 0, "max": 10000000, "step": 1,
+                                        "tooltip": "トリミング開始フレーム (In)"}),
+                "end_frame": ("INT", {"default": -1, "min": -10000000, "max": 10000000, "step": 1,
+                                      "tooltip": "トリミング終了フレーム (Out)。-1=最終フレーム"}),
+                "frame_step": ("INT", {"default": 1, "min": 1, "max": 120, "step": 1,
+                                       "tooltip": "トリミング出力時の間引き間隔 (1=全フレーム)"}),
+            },
+        }
 
     @classmethod
     def VALIDATE_INPUTS(cls, video, **kw):
@@ -138,18 +199,23 @@ class H3LoadVideoFrame:
         return True
 
     @classmethod
-    def IS_CHANGED(cls, video, frame_index):
+    def IS_CHANGED(cls, video, frame_index, output_mode="single_frame", start_frame=0, end_frame=-1, frame_step=1):
         try:
             p = resolve_video_path(video)
-            return f"{os.path.getmtime(p)}-{os.path.getsize(p)}-{frame_index}"
+            return f"{os.path.getmtime(p)}-{os.path.getsize(p)}-{frame_index}-{output_mode}-{start_frame}-{end_frame}-{frame_step}"
         except Exception:
             return "missing"
 
-    def run(self, video, frame_index):
-        rgb, actual, t, total = read_frame(resolve_video_path(video), frame_index)
-        img = torch.from_numpy(rgb.astype(np.float32) / 255.0)[None,]
-        fps = video_info(resolve_video_path(video))["fps"]
-        return (img, actual, float(t), total, fps, os.path.basename(video))
+    def run(self, video, frame_index, output_mode="single_frame", start_frame=0, end_frame=-1, frame_step=1):
+        path = resolve_video_path(video)
+        info = video_info(path)
+        if output_mode == "trim_range":
+            batch, actual, t, total = read_frame_range(path, start_frame, end_frame, frame_step, info=info)
+            img = torch.from_numpy(batch.astype(np.float32) / 255.0)
+        else:
+            rgb, actual, t, total = read_frame(path, frame_index, info=info)
+            img = torch.from_numpy(rgb.astype(np.float32) / 255.0)[None,]
+        return (img, actual, float(t), total, info["fps"], os.path.basename(video))
 
 
 class H3PickFrame:

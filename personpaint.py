@@ -239,6 +239,7 @@ class H3SAM2ModelLoader:
     def load(self, model_name, precision):
         import comfy.model_management as mm
         try:
+            from hydra import initialize_config_module
             from hydra.core.global_hydra import GlobalHydra
             from sam2.build_sam import build_sam2_video_predictor
         except ImportError as e:
@@ -256,6 +257,7 @@ class H3SAM2ModelLoader:
             dtype = torch.float32
         if GlobalHydra.instance().is_initialized():
             GlobalHydra.instance().clear()
+        initialize_config_module("sam2", version_base="1.2")
         predictor = build_sam2_video_predictor(cfg, ckpt, device=device)
         amp = contextlib.nullcontext if dtype == torch.float32 else (lambda: torch.autocast(device.type, dtype=dtype))
         return ({"predictor": predictor, "device": device, "amp": amp},)
