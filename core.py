@@ -1,8 +1,7 @@
-"""H3 Comic v2 の純粋ロジック。torch / ComfyUI に依存せず単体テスト可能。"""
+"""H3 Comic の純粋ロジック。torch / ComfyUI に依存しないので単体テストできる。"""
 import json
 import math
 import os
-import re
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -17,13 +16,7 @@ PAGE_SIZES = {
 }
 AREAS = {"4K": 4096 * 4096, "2K": 2048 * 2048, "1K": 1024 * 1024}
 TEXT_MODES = ["モデルに文字を描かせる", "吹き出しは空欄", "文字なし"]
-KIND_LABEL = {
-    "speech": "吹き出し",
-    "thought": "心の声の吹き出し",
-    "shout": "叫びのギザギザ吹き出し",
-    "sfx": "擬音",
-    "narration": "ナレーション枠",
-}
+KIND_LABEL = {"speech": "吹き出し", "sfx": "擬音", "narration": "ナレーション枠"}
 
 
 def size_for(page_size, area):
@@ -53,19 +46,17 @@ def simplify(pts, eps=1e-9):
     return out if len(out) >= 3 else list(pts)
 
 
-def inset_xy(pts_in, dx_in, dy_in=None):
-    if dy_in is None:
-        dy_in = dx_in
+def inset(pts_in, d):
     pts = simplify(pts_in)
     n = len(pts)
     sgn = 1 if _area(pts) > 0 else -1
     lines = []
     for i in range(n):
         a, b = pts[i], pts[(i + 1) % n]
-        vx, vy = b[0] - a[0], b[1] - a[1]
-        L = math.hypot(vx, vy) or 1.0
-        nx, ny = -vy / L * sgn, vx / L * sgn
-        lines.append(((a[0] + nx * dx_in, a[1] + ny * dy_in), (vx, vy)))
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        L = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / L * sgn, dx / L * sgn
+        lines.append(((a[0] + nx * d, a[1] + ny * d), (dx, dy)))
     out = []
     for i in range(n):
         (p1, d1), (p2, d2) = lines[i - 1], lines[i]
@@ -76,20 +67,6 @@ def inset_xy(pts_in, dx_in, dy_in=None):
         t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / den
         out.append((p1[0] + d1[0] * t, p1[1] + d1[1] * t))
     return out
-
-
-def inset(pts_in, d):
-    return inset_xy(pts_in, d, d)
-
-
-def apply_bleed(pts, bleed, margin=0.05):
-    if not bleed:
-        return pts
-    return [
-        (0.0 if x <= margin else 1.0 if x >= 1.0 - margin else x,
-         0.0 if y <= margin else 1.0 if y >= 1.0 - margin else y)
-        for x, y in pts
-    ]
 
 
 def point_in_poly(p, pts):
@@ -109,6 +86,7 @@ def _bbox(pts):
 
 
 def rows_of(panels):
+    """読み順(右→左、上→下)の行グルーピング。web/h3_geometry.js の rowsOf と同一。"""
     items = []
     for i, p in enumerate(panels):
         x0, y0, x1, y1 = _bbox(p["pts"])
@@ -130,29 +108,11 @@ def rows_of(panels):
     return rows
 
 
-# ---------------------------------------------------------------- データ & 脚本パース
-def default_meta():
-    return {
-        "style": "白黒、ペン画の線、スクリーントーン使用",
-        "characters": "",
-        "ref_notes": "",
-        "promptLang": "ja",
-        "customHeader": "",
-        "play_overall": "",          # ページ全体のプレイ内容（例: フェラのしはじめから口内射精まで）
-        "play_intensity": "normal",  # soft / normal / hard
-        "use_char_ref": True,        # ONなら登場女性は参照キャラに統一
-    }
-
-
+# ---------------------------------------------------------------- データ
 def default_data():
     m = 0.04
-    return {
-        "v": 2,
-        "panels": [{"pts": [[m, m], [1 - m, m], [1 - m, 1 - m], [m, 1 - m]], "scene": "", "play": "", "order": 1, "bleed": False, "borderless": False}],
-        "bubbles": [],
-        "manualOrder": False,
-        "meta": default_meta(),
-    }
+    return {"v": 1, "panels": [{"pts": [[m, m], [1 - m, m], [1 - m, 1 - m], [m, 1 - m]], "scene": "", "order": 1}],
+            "bubbles": [], "manualOrder": False}
 
 
 def parse_data(s):
@@ -165,17 +125,6 @@ def parse_data(s):
     if not ok:
         d = default_data()
     d["bubbles"] = [b for b in d.get("bubbles", []) if isinstance(b, dict) and "x" in b and "y" in b]
-    meta = default_meta()
-    if isinstance(d.get("meta"), dict):
-        meta.update(d["meta"])
-    d["meta"] = meta
-    for p in d["panels"]:
-        p["bleed"] = bool(p.get("bleed", False))
-        p["borderless"] = bool(p.get("borderless", False))
-        if "play" not in p or not isinstance(p.get("play"), str):
-            p["play"] = ""
-        if "scene" not in p or not isinstance(p.get("scene"), str):
-            p["scene"] = ""
     if not all(isinstance(p.get("order"), int) for p in d["panels"]):
         k = 1
         for r in rows_of(d["panels"]):
@@ -185,103 +134,17 @@ def parse_data(s):
     return d
 
 
-def apply_script_text(data, script_text):
-    """外部LLM等からの脚本テキストを data に反映する。"""
-    if not script_text or not script_text.strip():
-        return data
-    blocks, cur = [], None
-    for raw in script_text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        mh = re.match(r"^(?:#|コマ)(\d+)[:：\s]*(.*)$", line)
-        if mh:
-            cur = {"order": int(mh.group(1)), "scene": mh.group(2).strip(), "bubbles": []}
-            blocks.append(cur)
-            continue
-        if cur is None:
-            cur = {"order": len(blocks) + 1, "scene": "", "bubbles": []}
-            blocks.append(cur)
-        mt = re.match(r"^\[(ナレーション|擬音|心の声|叫び|セリフ)\]\s*(.+)$", line)
-        if mt:
-            kmap = {"ナレーション": "narration", "擬音": "sfx", "心の声": "thought", "叫び": "shout", "セリフ": "speech"}
-            cur["bubbles"].append({"kind": kmap[mt.group(1)], "speaker": "", "text": mt.group(2).strip("「」『』")})
-            continue
-        ms = re.match(r"^([^「『:\[\]]+?)[:：]?[「『](.+)[」』]$", line)
-        if ms:
-            txt = ms.group(2).strip()
-            kind = "shout" if txt.endswith(("！", "!")) else "speech"
-            cur["bubbles"].append({"kind": kind, "speaker": ms.group(1).strip(), "text": txt})
-            continue
-        cur["scene"] = (cur["scene"] + " " + line).strip()
-
-    by_order = {p["order"]: i for i, p in enumerate(data["panels"])}
-    for blk in blocks:
-        idx = by_order.get(blk["order"], blk["order"] - 1)
-        if idx < 0 or idx >= len(data["panels"]):
-            continue
-        p = data["panels"][idx]
-        if blk["scene"]:
-            p["scene"] = blk["scene"]
-        bb = _bbox(p["pts"])
-        w, h = bb[2] - bb[0], bb[3] - bb[1]
-        for bi, b in enumerate(blk["bubbles"]):
-            bx = min(1.0, max(0.0, bb[2] - w * (0.24 + 0.22 * (bi % 3))))
-            by = min(1.0, max(0.0, bb[1] + h * (0.24 + 0.22 * (bi // 3))))
-            data["bubbles"].append({
-                "kind": b["kind"], "speaker": b["speaker"], "text": b["text"],
-                "x": bx, "y": by, "scale": 1.0,
-            })
-    return data
-
-
-# ---------------------------------------------------------------- 枠線画像 & マスク生成
-def _panel_poly_px(p, W, H, gx, gy):
-    pts = [(x * W, y * H) for x, y in apply_bleed(p["pts"], p.get("bleed", False))]
-    return pts if p.get("bleed", False) else inset_xy(pts, gx, gy)
-
-
-def render_frames(panels, W, H, gutter_x, line_frac, gutter_y=None):
-    if gutter_y is None:
-        gutter_y = gutter_x
+# ---------------------------------------------------------------- 枠線画像
+def render_frames(panels, W, H, gutter, line_frac):
     img = Image.new("RGB", (W, H), (255, 255, 255))
     dr = ImageDraw.Draw(img)
-    lw = max(2, round(line_frac * W))
-    gx, gy = gutter_x * W / 2, gutter_y * W / 2
+    lw, g = max(2, round(line_frac * W)), gutter * W / 2
     for p in panels:
-        poly = _panel_poly_px(p, W, H, gx, gy)
+        pts = [(x * W, y * H) for x, y in p["pts"]]
+        poly = inset(pts, g)
         dr.polygon(poly, fill=(255, 255, 255))
-        if not p.get("borderless", False):
-            dr.line(poly + [poly[0]], fill=(0, 0, 0), width=lw, joint="curve")
+        dr.line(poly + [poly[0]], fill=(0, 0, 0), width=lw, joint="curve")
     return img
-
-
-def render_panel_masks(panels, W, H, gutter_x, gutter_y=None):
-    """各コマの領域を示すグレースケール(L)画像リストを読み順で返す。"""
-    if gutter_y is None:
-        gutter_y = gutter_x
-    gx, gy = gutter_x * W / 2, gutter_y * W / 2
-    ordered = sorted(panels, key=lambda p: p.get("order", 0))
-    masks = []
-    for p in ordered:
-        m = Image.new("L", (W, H), 0)
-        poly = _panel_poly_px(p, W, H, gx, gy)
-        ImageDraw.Draw(m).polygon(poly, fill=255)
-        masks.append(m)
-    return masks
-
-
-def render_bubble_mask(bubbles, W, H, size_ratio=0.022):
-    """全吹き出し領域のグレースケール(L)マスクを返す。"""
-    m = Image.new("L", (W, H), 0)
-    dr = ImageDraw.Draw(m)
-    base = max(12, int(W * size_ratio))
-    for b in bubbles:
-        sc = float(b.get("scale", 1.0))
-        rx, ry = base * 2.8 * sc, base * 3.6 * sc
-        cx, cy = b["x"] * W, b["y"] * H
-        dr.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=255)
-    return m
 
 
 # ---------------------------------------------------------------- プロンプト
@@ -309,142 +172,45 @@ def owner_panel(panels, x, y):
     return best
 
 
-def describe_layout(panels, lang="ja"):
+def describe_layout(panels):
     rows = rows_of(panels)
     total_h = sum(r["y1"] - r["y0"] for r in rows) or 1
-    lines = [f"Total {len(panels)} panels in {len(rows)} rows." if lang == "en" else f"全{len(panels)}コマ。{len(rows)}段(rows)構成。"]
+    lines = [f"全{len(panels)}コマ。{len(rows)}段(rows)構成。"]
     where = {}
     for ri, r in enumerate(rows):
         widths = [m["x1"] - m["x0"] for m in r["m"]]
         sw = sum(widths) or 1
-        names = (", " if lang == "en" else "、").join(
-            f"Panel {panels[m['i']]['order']}" if lang == "en" else f"コマ{panels[m['i']]['order']}" for m in r["m"]
-        )
+        names = "、".join(f"コマ{panels[m['i']]['order']}" for m in r["m"])
         wp = "・".join(f"{round(w / sw * 100)}%" for w in widths)
         hp = round((r["y1"] - r["y0"]) / total_h * 100)
-        if lang == "en":
-            lines.append(f"Row {ri + 1}: {len(r['m'])} cols, height ~{hp}%, right-to-left: {names} (width {wp}).")
-        else:
-            lines.append(f"{ri + 1}段目:{len(r['m'])}列(columns)、高さ約{hp}%、右から{names}(幅 {wp})。")
+        lines.append(f"{ri + 1}段目:{len(r['m'])}列(columns)、高さ約{hp}%、右から{names}(幅 {wp})。")
         for ci, m in enumerate(r["m"]):
-            where[m["i"]] = f"Row {ri + 1}, #{ci + 1} from right" if lang == "en" else f"{ri + 1}段目・右から{ci + 1}番目"
+            where[m["i"]] = f"{ri + 1}段目・右から{ci + 1}番目"
     return "\n".join(lines), where
 
 
-def build_prompt(data, text_mode, style="", characters="", ref_notes="", ref_roles=None):
-    meta = data.get("meta") or default_meta()
-    lang = meta.get("promptLang", "ja")
-    style = style.strip() if style and style.strip() else (meta.get("style") or "")
-    characters = characters.strip() if characters and characters.strip() else (meta.get("characters") or "")
-    ref_notes = ref_notes.strip() if ref_notes and ref_notes.strip() else (meta.get("ref_notes") or "")
-    custom_header = (meta.get("customHeader") or "").strip()
-    play_overall = (meta.get("play_overall") or "").strip()
-    play_intensity = (meta.get("play_intensity") or "normal").strip().lower()
-
+def build_prompt(data, text_mode, style, characters, ref_notes, ref_roles):
     panels, bubbles = data["panels"], data["bubbles"]
-    layout, where = describe_layout(panels, lang)
+    layout, where = describe_layout(panels)
     order = sorted(range(len(panels)), key=lambda i: panels[i]["order"])
     num = {i: panels[i]["order"] for i in range(len(panels))}
 
-    if custom_header:
-        out = [custom_header]
-    elif lang == "en":
-        out = ["[Purpose] Japanese black-and-white manga page. <Picture 1> is the panel frame layout. "
-               "Keep panel positions, sizes, and borders strictly as given. Reading order is right-to-left, top-to-bottom."]
-    else:
-        out = ["【用途】日本の白黒漫画の原稿1ページ。<Picture 1>はコマ割りの枠線画像で、"
-               "枠の位置・大きさ・数・枠線は変更せず、枠の内側にだけ絵を描く。枠からはみ出さない。"
-               "読み順は右から左、上から下。"]
-
-    refs = [r.strip() for r in (ref_roles or []) if r and r.strip()]
+    out = ["【用途】日本の白黒漫画の原稿1ページ。<Picture 1>はコマ割りの枠線画像で、"
+           "枠の位置・大きさ・数・枠線は変更せず、枠の内側にだけ絵を描く。枠からはみ出さない。"
+           "読み順は右から左、上から下。"]
+    refs = [r.strip() for r in ref_roles if r and r.strip()]
     if ref_notes.strip():
         refs.append(ref_notes.strip())
     if refs:
-        out.append(("[Reference Roles]\n" if lang == "en" else "【参照画像の役割】\n") + "\n".join(refs))
+        out.append("【参照画像の役割】\n" + "\n".join(refs))
     if characters.strip():
-        out.append(("[Characters]\n" if lang == "en" else "【キャラクター】\n") + characters.strip())
-
-    # キャラリファレンス強制スイッチ
-    use_char_ref = bool(meta.get("use_char_ref", True))
-    if use_char_ref:
-        if lang == "en":
-            out.append(
-                "[Character Reference Lock]\n"
-                "All female characters that appear must match the appearance (face, hair, outfit, body type) "
-                "of the female reference image (<Picture 2> if provided). "
-                "All male characters must match the male reference (<Picture 3> if provided). "
-                "Do not invent a different face or hairstyle. Keep poses and actions as specified per panel."
-            )
-        else:
-            out.append(
-                "【キャラリファレンス固定】\n"
-                "登場する女性キャラクターはすべて女性参照画像（通常 <Picture 2>）の外見"
-                "（顔立ち・髪型・服装・体型）に統一する。"
-                "男性が登場する場合は男性参照（通常 <Picture 3>）に合わせる。"
-                "参照と違う顔・髪型を作らない。ポーズや行動は各コマの指定に従う。"
-            )
-
-    # ページ全体のプレイ内容（エロ漫画の連続アクション向け）
-    if play_overall:
-        if lang == "en":
-            intensity_note = {
-                "soft": "Keep the depiction relatively restrained.",
-                "hard": "Depict the sexual acts and fluids explicitly and clearly.",
-                "normal": "Depict the sexual acts clearly with visible contact and body state.",
-            }.get(play_intensity, "Depict the sexual acts clearly with visible contact and body state.")
-            out.append(f"[Overall Play Sequence]\n{play_overall}\n{intensity_note} "
-                       "Each panel shows a distinct frozen moment of the continuous action. "
-                       "Keep character appearance consistent across all panels using the reference images.")
-        else:
-            intensity_note = {
-                "soft": "描写は比較的控えめに。",
-                "hard": "性行為と液体を明確かつ露骨に描写する。",
-                "normal": "接触点・体の向き・液体の状態をはっきり描く。",
-            }.get(play_intensity, "接触点・体の向き・液体の状態をはっきり描く。")
-            out.append(f"【ページ全体のプレイ】\n{play_overall}\n"
-                       f"{intensity_note} 各コマはその連続動作の中の明確な一瞬を描く。"
-                       "キャラクターの外見は参照画像に合わせて全コマで一貫させる。")
-
-    out.append(("[Layout]\n" if lang == "en" else "【レイアウト】\n") + layout)
-
-    # 各コマの内容：play があれば優先し、scene を補足として使う
+        out.append("【キャラクター】\n" + characters.strip())
+    out.append("【レイアウト】\n" + layout)
     scenes = []
     for i in order:
-        p = panels[i]
-        flags = []
-        if p.get("bleed"):
-            flags.append("bleed to page edge" if lang == "en" else "断ち切り")
-        if p.get("borderless"):
-            flags.append("borderless" if lang == "en" else "枠線なし")
-        fstr = f"[{'/'.join(flags)}] " if flags else ""
-
-        play = (p.get("play") or "").strip()
-        scene = (p.get("scene") or "").strip()
-
-        if play and scene:
-            content = f"{play}。{scene}" if lang != "en" else f"{play}. {scene}"
-        elif play:
-            content = play
-        elif scene:
-            content = scene
-        else:
-            if play_overall:
-                content = ("(Continue the overall play sequence naturally)" if lang == "en"
-                           else "(全体のプレイの流れに合わせて自然に描く)")
-            else:
-                content = ("(Draw naturally following the story)" if lang == "en"
-                           else "(状況の指定なし。物語の流れに合わせて描く)")
-
-        # エロ向けの物理的な描写を促す短いヒント
-        if play or play_overall:
-            if lang == "en":
-                content += " Show clear body orientation, contact points, hands, and visible fluids or clothing state."
-            else:
-                content += " 体の向き・接触点・手の位置・衣服の状態・液体があれば明確に描く。"
-
-        scenes.append(f"Panel {num[i]} ({where[i]}): {fstr}{content}" if lang == "en"
-                      else f"コマ{num[i]}({where[i]}):{fstr}{content}")
-    out.append(("[Panel Scenes]\n" if lang == "en" else "【各コマの絵】\n") + "\n".join(scenes))
+        s = (panels[i].get("scene") or "").strip() or "(状況の指定なし。物語の流れに合わせて描く)"
+        scenes.append(f"コマ{num[i]}({where[i]}):{s}")
+    out.append("【各コマの絵】\n" + "\n".join(scenes))
 
     per = {}
     for b in bubbles:
@@ -460,8 +226,8 @@ def build_prompt(data, text_mode, style="", characters="", ref_notes="", ref_rol
             if text_mode == TEXT_MODES[0]:
                 if not text:
                     continue
-                attr = "描き文字" if kind == "sfx" else "縦書き"
-                if who and kind in ("speech", "shout", "thought"):
+                attr = ("描き文字" if kind == "sfx" else "縦書き")
+                if who and kind == "speech":
                     attr += f"、{who}のセリフ、口元の近く"
                 tlines.append(f"・コマ{num[i]}の{label}({attr}、コマ内の{pos}):「{text}」")
             elif text_mode == TEXT_MODES[1] and kind != "sfx":
@@ -469,18 +235,18 @@ def build_prompt(data, text_mode, style="", characters="", ref_notes="", ref_rol
     if text_mode == TEXT_MODES[0]:
         out.append("【文字】表示する文字は次の引用のみ。それ以外の文字は一切入れない。\n" + ("\n".join(tlines) or "(なし)"))
     elif text_mode == TEXT_MODES[1]:
-        out.append("【文字】吹き出しは描くが中身は空欄にする。文字・擬音・数字は一切入れない。吹き出しの位置:\n" + ("\n".join(tlines) or "(吹き出しなし)"))
+        out.append("【文字】吹き出しは描くが中身は空欄にする。文字・擬音・数字は一切入れない。吹き出しの位置:\n"
+                   + ("\n".join(tlines) or "(吹き出しなし)"))
     else:
         out.append("【文字】no text, letters or numbers in the image. 吹き出しも描かない。")
     if style.strip():
-        out.append(("[Style] " if lang == "en" else "【画風】") + style.strip())
+        out.append("【画風】" + style.strip())
     return "\n\n".join(out)
 
 
-# ---------------------------------------------------------------- 写植 v2 (縦書き・縦中横・吹き出し形状・しっぽ)
+# ---------------------------------------------------------------- 写植(縦書き)
 _VERT_ROT = set("ー—―…~〜()（）「」『』[]【】〈〉《》-")
 _VERT_SHIFT = set("。、，．")
-_SMALL_KANA = set("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ")
 _FONT_CANDIDATES = [
     "C:/Windows/Fonts/YuGothB.ttc", "C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/msgothic.ttc",
     "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
@@ -496,111 +262,52 @@ def find_font(path=""):
     raise FileNotFoundError("日本語フォントが見つかりません。font_path に .ttf/.ttc/.otf のパスを指定してください。")
 
 
-def _tokenize_vertical(text):
-    """縦中横(!?, !!, 2桁半角数字)を1トークンにまとめる。"""
-    tokens, i, n = [], 0, len(text)
-    while i < n:
-        pair = text[i:i + 2]
-        if len(pair) == 2 and (pair in ("!?", "?!", "!!", "！？", "？！", "！！") or (pair.isdigit() and pair.isascii())):
-            tokens.append(pair)
-            i += 2
-        else:
-            tokens.append(text[i])
-            i += 1
-    return tokens
-
-
-def _draw_token(img, dr, tok, cx, cy, font, tcy_font, size, fill, stroke_w, stroke_fill):
-    if len(tok) == 2:
-        dr.text((cx, cy), tok, font=tcy_font, fill=fill, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke_fill)
-        return
-    ch = tok
+def _draw_char(img, dr, ch, cx, cy, font, size, fill, stroke_w, stroke_fill):
     if ch in _VERT_ROT:
         tmp = Image.new("RGBA", (size * 2, size * 2), (0, 0, 0, 0))
-        ImageDraw.Draw(tmp).text((size, size), ch, font=font, fill=fill, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke_fill)
+        ImageDraw.Draw(tmp).text((size, size), ch, font=font, fill=fill, anchor="mm",
+                                 stroke_width=stroke_w, stroke_fill=stroke_fill)
         tmp = tmp.rotate(-90)
         img.paste(tmp, (int(cx - size), int(cy - size)), tmp)
         return
     if ch in _VERT_SHIFT:
-        cx, cy = cx + size * 0.45, cy - size * 0.45
-    elif ch in _SMALL_KANA:
-        cx, cy = cx + size * 0.12, cy - size * 0.08
+        cx, cy = cx + size * 0.5, cy - size * 0.5
     dr.text((cx, cy), ch, font=font, fill=fill, anchor="mm", stroke_width=stroke_w, stroke_fill=stroke_fill)
 
 
-def _draw_bubble_bg(dr, kind, cx, cy, ax, ay, left, top, bw, bh, size, tail_px=None):
-    w_line = max(2, size // 12)
-    if tail_px and kind in ("speech", "shout"):
-        tx, ty = tail_px
-        ang = math.atan2(ty - cy, tx - cx)
-        px, py = -math.sin(ang) * size * 0.45, math.cos(ang) * size * 0.45
-        tri = [(cx + px, cy + py), (tx, ty), (cx - px, cy - py)]
-        dr.polygon(tri, fill=(255, 255, 255), outline=(0, 0, 0))
-    if kind == "speech":
-        dr.ellipse([cx - ax, cy - ay, cx + ax, cy + ay], fill=(255, 255, 255), outline=(0, 0, 0), width=w_line)
-    elif kind == "thought":
-        n_bumps = 12
-        for i in range(n_bumps):
-            a = 2 * math.pi * i / n_bumps
-            bx, by = cx + math.cos(a) * ax * 0.82, cy + math.sin(a) * ay * 0.82
-            r = max(ax, ay) * 0.34
-            dr.ellipse([bx - r, by - r, bx + r, by + r], fill=(255, 255, 255), outline=(0, 0, 0), width=w_line)
-        dr.ellipse([cx - ax * 0.86, cy - ay * 0.86, cx + ax * 0.86, cy + ay * 0.86], fill=(255, 255, 255))
-    elif kind == "shout":
-        spikes, pts = 18, []
-        for i in range(spikes * 2):
-            a = math.pi * i / spikes
-            mult = 1.25 if i % 2 == 0 else 0.90
-            pts.append((cx + math.cos(a) * ax * mult, cy + math.sin(a) * ay * mult))
-        dr.polygon(pts, fill=(255, 255, 255), outline=(0, 0, 0))
-        dr.line(pts + [pts[0]], fill=(0, 0, 0), width=w_line, joint="curve")
-    elif kind == "narration":
-        p = size * 0.5
-        dr.rectangle([left - p, top - p, left + bw + p, top + bh + p], fill=(255, 255, 255), outline=(0, 0, 0), width=max(2, size // 14))
-
-
 def letter_page(img, data, font_path="", size_ratio=0.022, max_rows=8, draw_bubble=True):
+    """data の bubbles を縦書きで img(PIL RGB) に写植する。"""
     img = img.convert("RGB")
     W, H = img.size
     fpath = find_font(font_path)
     dr = ImageDraw.Draw(img)
     base = max(10, int(W * size_ratio))
     for b in data.get("bubbles", []):
-        raw_text = (b.get("text") or "").replace("\\n", "\n")
-        if not raw_text.strip():
+        text = (b.get("text") or "").replace("\n", "")
+        if not text:
             continue
         kind = b.get("kind", "speech")
-        sc = float(b.get("scale", 1.0))
-        size = max(8, int(base * (2.2 if kind == "sfx" else 1.0) * sc))
+        size = int(base * (2.2 if kind == "sfx" else 1.0))
         font = ImageFont.truetype(fpath, size)
-        tcy_font = ImageFont.truetype(fpath, max(8, int(size * 0.68)))
         rows = max(2, max_rows if kind != "sfx" else 6)
-
-        # 改行は強制改列として分割
-        cols = []
-        for seg in raw_text.split("\n"):
-            toks = _tokenize_vertical(seg)
-            if not toks:
-                continue
-            for i in range(0, len(toks), rows):
-                cols.append(toks[i:i + rows])
-        if not cols:
-            continue
-
+        cols = [text[i:i + rows] for i in range(0, len(text), rows)]
         cw, lh = int(size * 1.2), int(size * 1.05)
         bw, bh = cw * len(cols), lh * max(len(c) for c in cols)
         cx, cy = b["x"] * W, b["y"] * H
         left, top = cx - bw / 2, cy - bh / 2
-
-        if draw_bubble and kind != "sfx":
+        if draw_bubble and kind == "speech":
+            # 文字ブロック(bw×bh)の四隅が収まる楕円: 半径 = ブロック半寸 × √2 + 余白
             ax, ay = bw / 2 * 1.42 + size * 0.4, bh / 2 * 1.42 + size * 0.4
-            tail_px = (b["tail"][0] * W, b["tail"][1] * H) if isinstance(b.get("tail"), list) and len(b["tail"]) == 2 else None
-            _draw_bubble_bg(dr, kind, cx, cy, ax, ay, left, top, bw, bh, size, tail_px)
-
+            dr.ellipse([cx - ax, cy - ay, cx + ax, cy + ay],
+                       fill=(255, 255, 255), outline=(0, 0, 0), width=max(2, size // 12))
+        elif draw_bubble and kind == "narration":
+            p = size * 0.5
+            dr.rectangle([left - p, top - p, left + bw + p, top + bh + p], fill=(255, 255, 255),
+                         outline=(0, 0, 0), width=max(2, size // 14))
         sw = max(2, size // 8) if kind == "sfx" else 0
         for ci, col in enumerate(cols):
-            x = left + bw - cw * (ci + 0.5)
-            for ri, tok in enumerate(col):
+            x = left + bw - cw * (ci + 0.5)  # 右の列から
+            for ri, ch in enumerate(col):
                 y = top + lh * (ri + 0.5)
-                _draw_token(img, dr, tok, x, y, font, tcy_font, size, (0, 0, 0), sw, (255, 255, 255))
+                _draw_char(img, dr, ch, x, y, font, size, (0, 0, 0), sw, (255, 255, 255))
     return img
