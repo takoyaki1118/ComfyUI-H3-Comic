@@ -1,3 +1,4 @@
+import importlib
 import json
 import os
 
@@ -67,14 +68,14 @@ class H3CharacterRegionPicker:
     @classmethod
     def INPUT_TYPES(cls):
         d = folder_paths.get_input_directory()
-        files = [f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))]
+        files = [f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))] if os.path.isdir(d) else []
         try:
             files = folder_paths.filter_files_content_types(files, ["image"])
         except Exception:
             files = [f for f in files if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp"))]
         return {
             "required": {
-                "image": (sorted(files), {"image_upload": True}),
+                "image": (sorted(files) or ["none"], {"image_upload": True}),
                 "mode": (["crop (領域だけ切り出す)", "whole_page (ページ全体+領域を指示)"], {"default": "crop (領域だけ切り出す)"}),
                 "picture_number": ("INT", {"default": 2, "min": 1, "max": 16}),
                 "character_name": ("STRING", {"default": "キャラクター"}),
@@ -160,13 +161,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 }
 
 
-# ---- 追加モジュール(動画フレーム / 人物ペイント)。片方が読めなくても他のノードは使えるようにする ----
-import importlib
-
 for _mod in ("video_frame", "personpaint"):
     try:
         _m = importlib.import_module(f".{_mod}", __package__)
         NODE_CLASS_MAPPINGS.update(_m.NODE_CLASS_MAPPINGS)
         NODE_DISPLAY_NAME_MAPPINGS.update(_m.NODE_DISPLAY_NAME_MAPPINGS)
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         print(f"[H3 Comic] {_mod} を読み込めませんでした(他のノードは使えます): {_e}")

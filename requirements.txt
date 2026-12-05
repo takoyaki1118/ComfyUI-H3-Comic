@@ -1,5 +1,6 @@
-# H3 Comic の基本ノード(コマ割り/参照/写植)は追加依存なし。
-# 以下は「人物ペイント」ノード(H3 Comic: Person Paint)を使う場合のみ必要です。
-# 動画フレームノードは PyAV を使います(ComfyUI 本体に同梱)。
-ultralytics
-git+https://github.com/facebookresearch/sam2.git
+Pillow
+numpy
+av
+# Optional: for H3PersonPaint (YOLO + SAM 2)
+# ultralytics
+# git+https://github.com/facebookresearch/sam2.git

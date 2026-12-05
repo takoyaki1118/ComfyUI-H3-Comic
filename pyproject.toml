@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-h3-comic"
-version = "0.2.0"
-description = "Visual comic page tools for MiniMax-H3-Image in ComfyUI (panel layout editor, character region picker, lettering)"
+version = "0.3.0"
+description = "Modern visual comic page, video frame crop/trim, and graphical SAM2 tools for MiniMax-H3-Image in ComfyUI"
 requires-python = ">=3.10"
-dependencies = ["Pillow", "numpy"]
+dependencies = ["Pillow", "numpy", "av"]

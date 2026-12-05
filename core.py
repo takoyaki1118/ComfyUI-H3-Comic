@@ -296,7 +296,6 @@ def letter_page(img, data, font_path="", size_ratio=0.022, max_rows=8, draw_bubb
         cx, cy = b["x"] * W, b["y"] * H
         left, top = cx - bw / 2, cy - bh / 2
         if draw_bubble and kind == "speech":
-            # 文字ブロック(bw×bh)の四隅が収まる楕円: 半径 = ブロック半寸 × √2 + 余白
             ax, ay = bw / 2 * 1.42 + size * 0.4, bh / 2 * 1.42 + size * 0.4
             dr.ellipse([cx - ax, cy - ay, cx + ax, cy + ay],
                        fill=(255, 255, 255), outline=(0, 0, 0), width=max(2, size // 12))
@@ -306,7 +305,7 @@ def letter_page(img, data, font_path="", size_ratio=0.022, max_rows=8, draw_bubb
                          outline=(0, 0, 0), width=max(2, size // 14))
         sw = max(2, size // 8) if kind == "sfx" else 0
         for ci, col in enumerate(cols):
-            x = left + bw - cw * (ci + 0.5)  # 右の列から
+            x = left + bw - cw * (ci + 0.5)
             for ri, ch in enumerate(col):
                 y = top + lh * (ri + 0.5)
                 _draw_char(img, dr, ch, x, y, font, size, (0, 0, 0), sw, (255, 255, 255))
